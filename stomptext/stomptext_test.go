@@ -52,6 +52,16 @@ func decodeVersion(t *testing.T, v stomptext.Version, r io.Reader, o ...stomptex
 		if f.HeaderCount() != len(d.Headers) {
 			t.Errorf("%s frame: HeaderCount() = %d; All yielded %d entries", d.Cmd, f.HeaderCount(), len(d.Headers))
 		}
+		if hs := f.Headers(); !slices.Equal(hs, d.Headers) {
+			t.Errorf("%s frame: Headers() = %q; All yielded %q", d.Cmd, hs, d.Headers)
+		}
+		for _, to := range []stomptext.Version{stomptext.Version11, stomptext.Version12} {
+			got, gotErr := f.AppendTo(nil, to)
+			want, wantErr := stomptext.AppendFrame(nil, to, d.Cmd, d.Headers, []byte(d.Body))
+			if !bytes.Equal(got, want) || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
+				t.Errorf("%s frame: AppendTo(%v) = %q, %v; AppendFrame of its parts = %q, %v (FRM-37)", d.Cmd, to, got, gotErr, want, wantErr)
+			}
+		}
 		out = append(out, d)
 	}
 }
@@ -250,8 +260,9 @@ func TestDecoderErrorIsSticky(t *testing.T) {
 	}
 }
 
-func TestCloneSurvivesNextRead(t *testing.T) {
-	dec := stomptext.NewDecoder(strings.NewReader("MESSAGE\nk:1\n\nbody-1\x00MESSAGE\nk:2\n\nbody-2\x00"))
+func TestCloneSurvivesTheDecoderReusingItsBuffer(t *testing.T) {
+	in := "MESSAGE\nk:1\n\nbody-1\x00MESSAGE\nlonger-name:zzzz\nx:y\n\nother\x00"
+	dec := stomptext.NewDecoder(iotest.OneByteReader(strings.NewReader(in)))
 	f1, err := dec.ReadFrame()
 	if err != nil {
 		t.Fatal(err)
@@ -260,8 +271,74 @@ func TestCloneSurvivesNextRead(t *testing.T) {
 	if _, err := dec.ReadFrame(); err != nil {
 		t.Fatal(err)
 	}
-	if got := own(kept); got.Body != "body-1" || !slices.Equal(got.Headers, h("k", "1")) {
-		t.Errorf("clone after next read = %+v; want body-1 with k:1", got)
+	if got := own(kept); got.Cmd != stomptext.Message || got.Body != "body-1" || !slices.Equal(got.Headers, h("k", "1")) {
+		t.Errorf("clone after the decoder read another frame into its buffer = %+v; want MESSAGE body-1 with k:1 (FRM-28)", got)
+	}
+	if v, ok := kept.Header("k"); !ok || string(v) != "1" {
+		t.Errorf("clone Header(k) = %q, %v; want 1 (FRM-28)", v, ok)
+	}
+}
+
+func TestHeadersSurviveTheDecoderReusingItsBuffer(t *testing.T) {
+	dec := stomptext.NewDecoder(strings.NewReader("MESSAGE\nfoo:1\nesc\\c:a\\nb\nfoo:2\n\nbody\x00"))
+	f, err := dec.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.Headers()
+	dec.Reset(strings.NewReader("RECEIPT\nxxx:9\nyyyyy:zzzzz\nxxx:8\n\n\x00"))
+	if _, err := dec.ReadFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if want := h("foo", "1", "esc:", "a\nb", "foo", "2"); !slices.Equal(got, want) {
+		t.Errorf("Headers() after the decoder read another frame into its buffer = %q; want %q (FRM-28)", got, want)
+	}
+}
+
+func TestHeadersOfAFrameWithoutHeadersIsEmpty(t *testing.T) {
+	f, err := stomptext.NewDecoder(strings.NewReader("DISCONNECT\n\n\x00")).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs := f.Headers(); len(hs) != 0 {
+		t.Errorf("Headers() = %q; want none", hs)
+	}
+	if hs := (stomptext.Frame{}).Headers(); len(hs) != 0 {
+		t.Errorf("zero Frame Headers() = %q; want none", hs)
+	}
+}
+
+func TestAppendToReencodesADecodedFrameAfterAPrefix(t *testing.T) {
+	const wire = "MESSAGE\nsubscription:0\nesc\\c:a\\nb\ncontent-length:3\n\na\x00b\x00"
+	f, err := stomptext.NewDecoder(strings.NewReader(wire)).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.AppendTo([]byte("prefix"), stomptext.Version12)
+	if err != nil || string(got) != "prefix"+wire {
+		t.Errorf("AppendTo = %q, %v; want %q (FRM-37)", got, err, "prefix"+wire)
+	}
+}
+
+func TestAppendToFailsLeavingDstUnchanged(t *testing.T) {
+	dec := stomptext.NewDecoder(strings.NewReader("CONNECTED\nserver:a\rb\n\n\x00"))
+	dec.SetVersion(stomptext.Version11)
+	carriesCR, err := dec.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tt := range map[string]struct {
+		f    stomptext.Frame
+		want error
+	}{
+		"a 1.1 CONNECTED value with CR, in 1.2": {carriesCR, stomptext.ErrInvalidHeader},
+		"the zero Frame":                        {stomptext.Frame{}, stomptext.ErrUnknownCommand},
+	} {
+		dst := slices.Clip([]byte("prefix"))
+		got, err := tt.f.AppendTo(dst, stomptext.Version12)
+		if !errors.Is(err, tt.want) || string(got) != "prefix" {
+			t.Errorf("AppendTo of %s = %q, %v; want %q unchanged and %v (FRM-37)", name, got, err, "prefix", tt.want)
+		}
 	}
 }
 
@@ -330,25 +407,28 @@ func TestEncodeErrors(t *testing.T) {
 	}
 }
 
-func TestLimitOptionPanicsBelowOne(t *testing.T) {
+func TestLimitOptionBelowOneFailsReadFrame(t *testing.T) {
+	const input = "SEND\ndestination:/q\n\nx\x00"
 	for name, f := range map[string]func(int) stomptext.Options{
 		"MaxFrameSize": stomptext.MaxFrameSize, "MaxHeaderCount": stomptext.MaxHeaderCount, "MaxHeaderBytes": stomptext.MaxHeaderBytes,
 	} {
 		for _, n := range []int{-1, 0, 1} {
-			func() {
-				defer func() {
-					if panicked := recover() != nil; panicked != (n < 1) {
-						t.Errorf("%s(%d): panicked = %v; want %v", name, n, panicked, n < 1)
-					}
-				}()
-				f(n)
-			}()
+			d := stomptext.NewDecoder(strings.NewReader(input), f(n))
+			_, err := d.ReadFrame()
+			if got := errors.Is(err, stomptext.ErrInvalidOption); got != (n < 1) {
+				t.Errorf("%s(%d): ReadFrame = %v; ErrInvalidOption wanted: %v (FRM-20)", name, n, err, n < 1)
+			}
+			if _, again := d.ReadFrame(); n < 1 && !errors.Is(again, stomptext.ErrInvalidOption) {
+				t.Errorf("%s(%d): second ReadFrame = %v; want ErrInvalidOption again (FRM-20)", name, n, again)
+			}
+			d.Reset(strings.NewReader(input))
+			if _, err := d.ReadFrame(); err != nil {
+				t.Errorf("%s(%d): ReadFrame after Reset without options = %v; want a frame", name, n, err)
+			}
 		}
 	}
 }
 
-// randomFrames builds frames whose encoding is valid, with headers that need
-// escaping and bodies that contain NUL.
 func randomFrames(r *rand.Rand, n int) []decoded {
 	cmds := []stomptext.Command{stomptext.Send, stomptext.Message, stomptext.Error, stomptext.Receipt, stomptext.Ack}
 	alphabet := []byte("ab:\\\r\n \x00z")
@@ -709,20 +789,21 @@ func TestParseVersion(t *testing.T) {
 	}
 }
 
-func TestUnknownVersionPanics(t *testing.T) {
-	for name, call := range map[string]func(){
-		"SetVersion(1.0)":  func() { stomptext.NewDecoder(strings.NewReader("")).SetVersion(10) },
-		"SetVersion(0)":    func() { stomptext.NewDecoder(strings.NewReader("")).SetVersion(0) },
-		"AppendFrame(1.3)": func() { _, _ = stomptext.AppendFrame(nil, 13, stomptext.Send, nil, nil) },
-	} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s did not panic", name)
-				}
-			}()
-			call()
-		}()
+func TestUnknownVersionIsAnError(t *testing.T) {
+	for _, v := range []stomptext.Version{0, 10, 13} {
+		d := stomptext.NewDecoder(strings.NewReader("SEND\ndestination:/q\n\nx\x00"))
+		d.SetVersion(v)
+		if _, err := d.ReadFrame(); !errors.Is(err, stomptext.ErrUnknownVersion) {
+			t.Errorf("ReadFrame after SetVersion(%v) = %v; want ErrUnknownVersion (FRM-38)", v, err)
+		}
+		got, err := stomptext.AppendFrame([]byte("keep"), v, stomptext.Send, nil, nil)
+		if !errors.Is(err, stomptext.ErrUnknownVersion) || string(got) != "keep" {
+			t.Errorf("AppendFrame in %v = %q, %v; want dst unchanged and ErrUnknownVersion (FRM-38)", v, got, err)
+		}
+		got, err = stomptext.Frame{}.AppendTo([]byte("keep"), v)
+		if !errors.Is(err, stomptext.ErrUnknownVersion) || string(got) != "keep" {
+			t.Errorf("AppendTo in %v = %q, %v; want dst unchanged and ErrUnknownVersion (FRM-38)", v, got, err)
+		}
 	}
 }
 
@@ -874,5 +955,14 @@ func TestReadFrameWithADeclaredLengthBeyondTheInputFailsWithUnexpectedEOF(t *tes
 				t.Errorf("ReadFrame of a SEND declaring %s octets with 5000 present, MaxFrameSize(%d): err = %v; want io.ErrUnexpectedEOF", tt.length, tt.limit, err)
 			}
 		})
+	}
+}
+
+func TestDecoderWithoutAReaderFailsReadFrame(t *testing.T) {
+	var zero stomptext.Decoder
+	for name, d := range map[string]*stomptext.Decoder{"zero Decoder": &zero, "NewDecoder(nil)": stomptext.NewDecoder(nil)} {
+		if _, err := d.ReadFrame(); err == nil || errors.Is(err, io.EOF) {
+			t.Errorf("%s: ReadFrame = %v; want an error naming the missing reader", name, err)
+		}
 	}
 }

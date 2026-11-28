@@ -116,8 +116,9 @@ Case: 64 goroutines Send and Ack on one Client.
 
 ## CON-22 Logging
 
-Rule: The Client logs session transitions to the Logger option, default slog.Default, and never writes to stdout.
-Case: a reconnect after a network reset.
+Rule: The Client writes no log and nothing to stdout or stderr; WatchState (RCN-12) is how an application observes session transitions and their causes.
+Case: a reconnect after a network reset leaves slog.Default without a record (TestClientWritesNothingToSlogDefault).
+Rejected: a Logger option defaulting to slog.Default, which repeated what the state changes report, wrote to the process's logger unasked, and ran the handler under the Client lock
 
 ## CON-23 Unsupported frames from the broker
 
@@ -158,3 +159,15 @@ Case: the broker replies `ERROR receipt-id:<DISCONNECT receipt>`.
 
 Rule: A reconnect whose handshake completes after Close began starts no session and writes no frame; its connection is closed.
 Case: Close is called while the client reads CONNECTED on a reconnect.
+
+## CON-32 Receipts nobody waits for
+
+Assumed: A receipt whose caller stopped waiting, because its context ended, stays pending until the broker answers it or the session ends, and the Client sets no limit on their number. Heart-beats detect a broker that has stopped; a broker that keeps the connection alive and never answers receipts makes the pending set grow by one entry for each such call until the session ends.
+Case: Send with a 1 ms deadline against a broker that answers after 10 ms; the late RECEIPT is accepted and the entry removed.
+Rejected: forgetting the receipt when its caller stops waiting, which makes the broker's late RECEIPT one the session never issued, a protocol error that ends the session | ending the session after a number of unanswered receipts, a limit no caller has asked for
+
+## CON-33 No panics
+
+Rule: The library never panics. An option given a value it rejects changes no setting, and Open returns an error wrapping ErrInvalidOption without dialing, whatever options follow it. TCP and Versions take their first address and version as a required argument, so neither can be called with none. A nil option is an invalid option. A nil DialFunc given to Open and a nil Message given to ReadMessage return ErrInvalidRequest; a DialFunc that returns neither a connection nor an error is a failed attempt; a Decoder without a reader returns an error from ReadFrame. Nil contexts, nil receivers and zero values of Client, Subscription and Tx are not checked. A failure inside the Client that leaves a session unable to continue, such as a frame the session recorded but the encoder rejects, ends that session with an error beginning "stomp: internal:", reported like any other session end (RCN-12), and the Client reconnects; the call that met the failure returns the same error where it returns one.
+Case: Open with MaxAttempts(-1) returns ErrInvalidOption and never calls the DialFunc; TestLibraryCodeCallsNoPanic fails on any panic call in non-test code.
+Rejected: panicking on invalid option values when the option is created, which takes down the caller's process for a mistake an error reports | panicking on a failure inside the Client, which takes it down for one the session's end contains

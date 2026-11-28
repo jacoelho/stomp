@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -92,32 +93,56 @@ func TestBrokerErrorForSendReceiptIsReturnedAsServerError(t *testing.T) {
 	})
 }
 
-func TestOnStateReportsEveryTransition(t *testing.T) {
+func TestWatchStateReturnsEachChangeAndClosesItsChannelOnTheNext(t *testing.T) {
 	eachVersion(t, func(t *testing.T, b *broker) {
-		type change struct {
-			st  stomp.State
-			err bool
+		c, p := open(t, b, stomp.Backoff(time.Second, time.Second))
+		expect := func(next <-chan struct{}, want stomp.State, failed bool) <-chan struct{} {
+			t.Helper()
+			synctest.Wait()
+			if next != nil {
+				select {
+				case <-next:
+				default:
+					t.Fatalf("the previous change's channel is open after the change to %v (RCN-12)", want)
+				}
+			}
+			got, after := c.WatchState()
+			if got.State != want || (got.Err != nil) != failed || c.State() != want {
+				t.Fatalf("latest change %v (%v), State %v; want %v, with an error: %v (RCN-12)", got.State, got.Err, c.State(), want, failed)
+			}
+			select {
+			case <-after:
+				t.Fatalf("the channel of the latest change, to %v, is closed (RCN-12)", want)
+			default:
+			}
+			return after
 		}
-		changes := make(chan change, 16)
-		c, p := open(t, b, stomp.Backoff(time.Second, time.Second), stomp.OnState(func(st stomp.State, err error) {
-			changes <- change{st, err != nil}
-		}))
+		next := expect(nil, stomp.Connected, false)
 		p.conn.Close()
+		next = expect(next, stomp.Waiting, true)
+		time.Sleep(time.Second)
+		next = expect(next, stomp.Connecting, false)
 		p2 := b.accept()
 		p2.handshake("0,0")
-		synctest.Wait()
+		next = expect(next, stomp.Connected, false)
 		closeClient(t, c, p2)
-		close(changes)
-		var got []change
-		for ch := range changes {
-			got = append(got, ch)
+		expect(next, stomp.Closed, true)
+	})
+}
+
+func TestEveryWatcherOfAStateChangeIsWoken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBroker(t, "1.2")
+		c, p := open(t, b)
+		_, next := c.WatchState()
+		var woken sync.WaitGroup
+		for range 3 {
+			woken.Go(func() { <-next })
 		}
-		want := []change{
-			{stomp.Connected, false}, {stomp.Waiting, true},
-			{stomp.Connecting, false}, {stomp.Connected, false}, {stomp.Closed, true},
-		}
-		if !slices.Equal(got, want) {
-			t.Errorf("state changes = %v; want %v", got, want)
+		closeClient(t, c, p)
+		woken.Wait()
+		if got, _ := c.WatchState(); got.State != stomp.Closed || !errors.Is(got.Err, stomp.ErrClosed) {
+			t.Errorf("latest change after Close = %v (%v); want closed with ErrClosed (RCN-12)", got.State, got.Err)
 		}
 	})
 }
@@ -557,36 +582,74 @@ func TestTxCallsAfterCommitWithUnknownOutcomeAreDone(t *testing.T) {
 	})
 }
 
-func TestOptionValidation(t *testing.T) {
+func TestOpenRejectsAnInvalidOptionWithoutDialing(t *testing.T) {
 	for name, tc := range map[string]struct {
-		f     func()
-		panic bool
+		option func() stomp.Options
+		valid  bool
 	}{
-		"Heartbeat negative send":   {func() { stomp.Heartbeat(-1, 0) }, true},
-		"Heartbeat negative expect": {func() { stomp.Heartbeat(0, -1) }, true},
-		"Heartbeat zero":            {func() { stomp.Heartbeat(0, 0) }, false},
-		"HandshakeTimeout 0":        {func() { stomp.HandshakeTimeout(0) }, true},
-		"HandshakeTimeout 1":        {func() { stomp.HandshakeTimeout(1) }, false},
-		"WriteTimeout 0":            {func() { stomp.WriteTimeout(0) }, true},
-		"WriteTimeout 1":            {func() { stomp.WriteTimeout(1) }, false},
-		"WriteBufferLimit 0":        {func() { stomp.WriteBufferLimit(0) }, true},
-		"WriteBufferLimit 1":        {func() { stomp.WriteBufferLimit(1) }, false},
-		"Backoff base 0":            {func() { stomp.Backoff(0, 1) }, true},
-		"Backoff max 0":             {func() { stomp.Backoff(1, 0) }, true},
-		"Backoff 1 1":               {func() { stomp.Backoff(1, 1) }, false},
-		"MaxAttempts -1":            {func() { stomp.MaxAttempts(-1) }, true},
-		"MaxAttempts 0":             {func() { stomp.MaxAttempts(0) }, false},
-		"TCP no address":            {func() { stomp.TCP() }, true},
+		"Heartbeat negative send":   {func() stomp.Options { return stomp.Heartbeat(-1, 0) }, false},
+		"Heartbeat negative expect": {func() stomp.Options { return stomp.Heartbeat(0, -1) }, false},
+		"Heartbeat zero":            {func() stomp.Options { return stomp.Heartbeat(0, 0) }, true},
+		"HandshakeTimeout 0":        {func() stomp.Options { return stomp.HandshakeTimeout(0) }, false},
+		"HandshakeTimeout 1":        {func() stomp.Options { return stomp.HandshakeTimeout(1) }, true},
+		"WriteTimeout 0":            {func() stomp.Options { return stomp.WriteTimeout(0) }, false},
+		"WriteTimeout 1":            {func() stomp.Options { return stomp.WriteTimeout(1) }, true},
+		"WriteBufferLimit 0":        {func() stomp.Options { return stomp.WriteBufferLimit(0) }, false},
+		"WriteBufferLimit 1":        {func() stomp.Options { return stomp.WriteBufferLimit(1) }, true},
+		"Backoff base 0":            {func() stomp.Options { return stomp.Backoff(0, 1) }, false},
+		"Backoff max 0":             {func() stomp.Options { return stomp.Backoff(1, 0) }, false},
+		"Backoff 1 1":               {func() stomp.Options { return stomp.Backoff(1, 1) }, true},
+		"MaxAttempts -1":            {func() stomp.Options { return stomp.MaxAttempts(-1) }, false},
+		"MaxAttempts 0":             {func() stomp.Options { return stomp.MaxAttempts(0) }, true},
+		"Versions 1.0":              {func() stomp.Options { return stomp.Versions(10) }, false},
+		"Versions 1.2 then 1.3":     {func() stomp.Options { return stomp.Versions(stomp.V12, 13) }, false},
+		"Versions 1.1":              {func() stomp.Options { return stomp.Versions(stomp.V11) }, true},
+		"PrefetchHeader ack":        {func() stomp.Options { return stomp.PrefetchHeader("ack") }, false},
+		"PrefetchHeader empty":      {func() stomp.Options { return stomp.PrefetchHeader("") }, true},
+		"MaxFrameSize 0":            {func() stomp.Options { return stomptext.MaxFrameSize(0) }, false},
+		"MaxFrameSize 1":            {func() stomp.Options { return stomptext.MaxFrameSize(1) }, true},
+		"nil option":                {func() stomp.Options { return nil }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			defer func() {
-				if got := recover() != nil; got != tc.panic {
-					t.Errorf("panicked %v; want %v", got, tc.panic)
-				}
-			}()
-			tc.f()
+			refused := errors.New("dial refused")
+			dials := 0
+			dial := func(context.Context, int) (net.Conn, error) {
+				dials++
+				return nil, refused
+			}
+			_, err := stomp.Open(t.Context(), dial, tc.option(), stomp.MaxAttempts(1))
+			switch {
+			case tc.valid && (!errors.Is(err, refused) || errors.Is(err, stomp.ErrInvalidOption)):
+				t.Errorf("Open = %v; want the dial error (CON-33)", err)
+			case !tc.valid && (!errors.Is(err, stomp.ErrInvalidOption) || dials != 0):
+				t.Errorf("Open = %v after %d dials; want ErrInvalidOption without dialing (CON-33)", err, dials)
+			}
 		})
 	}
+}
+
+func TestOpenRejectsANilDialFunc(t *testing.T) {
+	if _, err := stomp.Open(t.Context(), nil); !errors.Is(err, stomp.ErrInvalidRequest) {
+		t.Errorf("Open with a nil DialFunc = %v; want ErrInvalidRequest (CON-33)", err)
+	}
+}
+
+func TestDialFuncReturningNoConnectionAndNoErrorIsAFailedAttempt(t *testing.T) {
+	dial := func(context.Context, int) (net.Conn, error) { return nil, nil }
+	if _, err := stomp.Open(t.Context(), dial, stomp.MaxAttempts(1)); err == nil {
+		t.Error("Open returned a Client for a DialFunc that returned no connection (CON-33)")
+	}
+}
+
+func TestReadMessageRejectsANilMessage(t *testing.T) {
+	eachVersion(t, func(t *testing.T, b *broker) {
+		c, p := open(t, b)
+		cs, _ := subscribe(t, c, p, stomp.SubscribeRequest{Destination: "/q"})
+		if err := cs.ReadMessage(t.Context(), nil); !errors.Is(err, stomp.ErrInvalidRequest) {
+			t.Errorf("ReadMessage into a nil Message = %v; want ErrInvalidRequest (CON-33)", err)
+		}
+		closeClient(t, c, p)
+	})
 }
 
 func TestTCPDialsTheAddressForTheAttempt(t *testing.T) {
@@ -752,14 +815,10 @@ func TestPrefetchHeaderCarriesCapacityAndSurvivesReconnect(t *testing.T) {
 
 func TestPrefetchHeaderValidation(t *testing.T) {
 	for _, name := range []string{"id", "ack", "destination", "receipt", "content-length"} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("PrefetchHeader(%q) did not panic", name)
-				}
-			}()
-			stomp.PrefetchHeader(name)
-		}()
+		dial := func(context.Context, int) (net.Conn, error) { return nil, errors.New("dialed") }
+		if _, err := stomp.Open(t.Context(), dial, stomp.PrefetchHeader(name)); !errors.Is(err, stomp.ErrInvalidOption) {
+			t.Errorf("Open with PrefetchHeader(%q) = %v; want ErrInvalidOption (SUB-37)", name, err)
+		}
 	}
 	eachVersion(t, func(t *testing.T, b *broker) {
 		c, p := open(t, b, stomp.PrefetchHeader("prefetch-count"), stomp.PrefetchHeader(""))
@@ -997,5 +1056,20 @@ func TestSubscribeRejectedWhileClosingReturnsTheServerError(t *testing.T) {
 			t.Fatalf("Subscribe = %v, %v; want the broker's *ServerError (SUB-51)", got.s, got.err)
 		}
 		<-closed
+	})
+}
+
+func TestFrameTheClientNeverExpectsEndsTheSessionWithAProtocolError(t *testing.T) {
+	eachVersion(t, func(t *testing.T, b *broker) {
+		c, p := open(t, b, stomp.Backoff(time.Second, time.Second))
+		p.send("SEND\ndestination:/q\n\nx\x00")
+		synctest.Wait()
+		if ch, _ := c.WatchState(); ch.State != stomp.Waiting || !errors.Is(ch.Err, stomp.ErrProtocol) {
+			t.Fatalf("after a SEND from the broker the Client is %v (%v); want waiting with ErrProtocol (CON-23)", ch.State, ch.Err)
+		}
+		p2 := b.accept()
+		p2.handshake("0,0")
+		synctest.Wait()
+		closeClient(t, c, p2)
 	})
 }

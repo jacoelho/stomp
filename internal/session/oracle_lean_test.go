@@ -175,7 +175,7 @@ var (
 	ackIDs   = []string{"m1", "m2", ""}
 	modes    = []string{"client", "client-individual"}
 	modeOf   = map[string]session.Mode{"client": session.Client, "client-individual": session.ClientIndividual}
-	userKeys = []string{"x-a", "", "destination", "receipt", "content-length", "id", "ack", "transaction"}
+	userKeys = []string{"x-a", "", "destination", "receipt", "content-length", "content-type", "id", "ack", "transaction"}
 )
 
 func (g *traceGen) pick(xs []string) string { return xs[g.r.IntN(len(xs))] }
@@ -420,6 +420,7 @@ func TestLeanOracleSessionTracesAgree(t *testing.T) {
 	}
 	resps := askOracle(t, reqs)
 	outcomes := map[string]int{}
+	errs := map[string]bool{}
 	steps := 0
 	for i, tr := range traces {
 		var want struct {
@@ -440,6 +441,7 @@ func TestLeanOracleSessionTracesAgree(t *testing.T) {
 			switch {
 			case got.Error != "":
 				key += ":" + got.Error
+				errs[got.Error] = true
 			case got.Event != nil:
 				key += ":" + got.Event.Kind
 			}
@@ -448,6 +450,11 @@ func TestLeanOracleSessionTracesAgree(t *testing.T) {
 		}
 	}
 	t.Logf("%d traces, %d steps agree; outcomes %v", len(traces), steps, outcomes)
+	for name := range sessionErrors {
+		if !errs[name] {
+			t.Errorf("no step ended in %s, so the traces no longer compare it", name)
+		}
+	}
 }
 
 func TestLeanOracleNegotiateAgrees(t *testing.T) {

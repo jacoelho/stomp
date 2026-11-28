@@ -131,6 +131,11 @@ type simApp struct {
 	overflows  int
 	staleAcks  int
 	txAcks     int // acknowledgements confirmed by a Commit
+
+	// confirmAcks makes every acknowledgement an AckWait until one returns
+	// nil, which sets ackConfirmed.
+	confirmAcks  atomic.Bool
+	ackConfirmed atomic.Bool
 }
 
 func (a *simApp) violate(prop, spec, format string, args ...any) {
@@ -139,8 +144,13 @@ func (a *simApp) violate(prop, spec, format string, args ...any) {
 	a.violations = append(a.violations, simViolation{prop, spec, fmt.Sprintf(format, args...)})
 }
 
-func (a *simApp) check(call, spec string, err error, allowed ...error) {
-	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+// check records an error a call returned that its documentation does not
+// allow. A context error is allowed only when ctx, the call's own, has ended.
+func (a *simApp) check(ctx context.Context, call, spec string, err error, allowed ...error) {
+	if err == nil {
+		return
+	}
+	if cerr := ctx.Err(); cerr != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return
 	}
 	for _, e := range allowed {
@@ -170,7 +180,9 @@ func (a *simApp) recordReturned(m stomp.Message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.returned[simKey(m.Body)] = true
-	if _, ok := a.deliveries[d]; !ok {
+	if _, ok := a.deliveries[d]; ok {
+		a.violations = append(a.violations, simViolation{"e", "SUB-11/SUB-12", fmt.Sprintf("ReadMessage returned delivery %s (%s) twice", d, simKey(m.Body))})
+	} else {
 		a.deliveries[d] = time.Now()
 	}
 	a.nexts++
@@ -204,6 +216,7 @@ type simWorld struct {
 	broker *simBroker
 	client *stomp.Client
 	app    *simApp
+	slots  int // consumers
 
 	logMu sync.Mutex
 	log   []string
@@ -245,18 +258,18 @@ func (w *simWorld) produce(ctx context.Context, id int, r *rand.Rand) {
 		}
 		key := fmt.Sprintf("p%d-%d", id, n)
 		err := c.Send(callCtx, stomp.Outgoing{Destination: simQueue, Body: simBody(r, key)})
-		cancel()
-		a.check("Send", "SND-5/SND-6/SND-8", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
+		a.check(callCtx, "Send", "SND-5/SND-6/SND-8", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 		a.mu.Lock()
 		a.sends = append(a.sends, simSendRec{key, err})
 		a.mu.Unlock()
+		cancel()
 	}
 }
 
 func (w *simWorld) produceTx(ctx context.Context, id, n int, r *rand.Rand) {
 	c, a := w.client, w.app
 	tx, err := c.Begin(ctx)
-	a.check("Begin", "TX-1", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
+	a.check(ctx, "Begin", "TX-1", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 	if err != nil {
 		return
 	}
@@ -264,7 +277,7 @@ func (w *simWorld) produceTx(ctx context.Context, id, n int, r *rand.Rand) {
 	for i := range 1 + r.IntN(3) {
 		key := fmt.Sprintf("p%d-%d.%d", id, n, i)
 		err := tx.Send(ctx, stomp.Outgoing{Destination: simQueue, Body: simBody(r, key)})
-		a.check("Tx.Send", "TX-2/TX-5", err, stomp.ErrTxAborted, stomp.ErrClosed)
+		a.check(ctx, "Tx.Send", "TX-2/TX-5", err, stomp.ErrTxAborted, stomp.ErrClosed)
 		rec.sends = append(rec.sends, simSendRec{key, err})
 		if r.IntN(3) == 0 {
 			simSleep(ctx, simDur(r, time.Millisecond, 200*time.Millisecond))
@@ -272,10 +285,10 @@ func (w *simWorld) produceTx(ctx context.Context, id, n int, r *rand.Rand) {
 	}
 	if rec.abort {
 		rec.err = tx.Abort(ctx)
-		a.check("Abort", "TX-4/TX-5", rec.err, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
+		a.check(ctx, "Abort", "TX-4/TX-5", rec.err, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
 	} else {
 		rec.err = tx.Commit(ctx)
-		a.check("Commit", "TX-4/TX-5/TX-6", rec.err, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
+		a.check(ctx, "Commit", "TX-4/TX-5/TX-6", rec.err, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
 	}
 	a.mu.Lock()
 	a.txs = append(a.txs, rec)
@@ -313,18 +326,19 @@ func (w *simWorld) consume(ctx context.Context, cc simConsumer, r *rand.Rand, he
 			nctx, cancel = context.WithTimeout(ctx, simDur(r, 20*time.Millisecond, 2*time.Second))
 		}
 		m, err := readNew(nctx, sub)
+		timedOut := nctx.Err() != nil && errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
+			if timedOut {
 				continue
 			}
 			if cc.endOnOverflow {
-				a.check("ReadMessage", "SUB-45/SUB-14", err, stomp.ErrOverflow, stomp.ErrClosed, errServerAllowed)
+				a.check(ctx, "ReadMessage", "SUB-13/SUB-45/SUB-14", err, stomp.ErrOverflow, stomp.ErrClosed, errServerAllowed)
 			} else {
-				a.check("ReadMessage", "SUB-8/SUB-14", err, stomp.ErrClosed, errServerAllowed)
+				a.check(ctx, "ReadMessage", "SUB-13/SUB-8/SUB-14", err, stomp.ErrClosed, errServerAllowed)
 			}
 			if errors.Is(err, stomp.ErrOverflow) {
 				a.mu.Lock()
@@ -349,8 +363,8 @@ func (w *simWorld) consume(ctx context.Context, cc simConsumer, r *rand.Rand, he
 		}
 		uctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err = sub.Unsubscribe(uctx)
+		a.check(uctx, "Unsubscribe", "SUB-15/SUB-17/SUB-26", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 		cancel()
-		a.check("Unsubscribe", "SUB-15/SUB-17/SUB-26", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 		a.setActive(cc.slot, "")
 		old := sub
 		sub = nil
@@ -370,7 +384,7 @@ func (w *simWorld) subscribe(ctx context.Context, cc simConsumer) *stomp.Subscri
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	s, err := w.client.Subscribe(sctx, stomp.SubscribeRequest{ID: cc.id, Destination: simQueue, Ack: cc.mode, Capacity: cc.capacity, EndOnOverflow: cc.endOnOverflow})
-	a.check("Subscribe", "SUB-4/SUB-5", err, stomp.ErrOutcomeUnknown, stomp.ErrDuplicateID, stomp.ErrClosed, errServerAllowed)
+	a.check(sctx, "Subscribe", "SUB-4/SUB-5", err, stomp.ErrOutcomeUnknown, stomp.ErrDuplicateID, stomp.ErrClosed, errServerAllowed)
 	if err != nil {
 		return nil
 	}
@@ -387,7 +401,7 @@ func (w *simWorld) drain(ctx context.Context, old *stomp.Subscription, mode stom
 		m, err := readNew(ctx, old)
 		if err != nil {
 			if ctx.Err() == nil {
-				a.check("ReadMessage after Unsubscribe", "SUB-14", err, stomp.ErrUnsubscribed, stomp.ErrOverflow, stomp.ErrClosed, errServerAllowed)
+				a.check(ctx, "ReadMessage after Unsubscribe", "SUB-14", err, stomp.ErrUnsubscribed, stomp.ErrOverflow, stomp.ErrClosed, errServerAllowed)
 			}
 			return
 		}
@@ -397,8 +411,8 @@ func (w *simWorld) drain(ctx context.Context, old *stomp.Subscription, mode stom
 		}
 		actx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err = old.Ack(actx, m)
+		a.check(actx, "Ack after Unsubscribe", "SUB-21", err, stomp.ErrStaleAck, stomp.ErrClosed)
 		cancel()
-		a.check("Ack after Unsubscribe", "SUB-21", err, stomp.ErrStaleAck, stomp.ErrClosed)
 		if err == nil {
 			d, _ := m.Headers.Get("x-delivery")
 			a.violate("e", "SUB-15/SUB-21", "Ack of delivery %s (%s) from unsubscribed %s returned nil: an ACK was written for a subscription that has ended", d, simKey(m.Body), old.ID())
@@ -411,6 +425,10 @@ func (w *simWorld) acknowledge(ctx context.Context, sub *stomp.Subscription, m s
 	actx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	roll := r.IntN(100)
+	confirm := a.confirmAcks.Load() && !a.ackConfirmed.Load()
+	if confirm {
+		roll = 0
+	}
 	if roll >= 90 && w.acknowledgeTx(actx, m, r) {
 		return
 	}
@@ -426,10 +444,13 @@ func (w *simWorld) acknowledge(ctx context.Context, sub *stomp.Subscription, m s
 	default:
 		call, err = "Ack", sub.Ack(actx, m)
 	}
+	if confirm && err == nil {
+		a.ackConfirmed.Store(true)
+	}
 	if strings.HasSuffix(call, "Wait") {
-		a.check(call, "SUB-20/SUB-21", err, stomp.ErrStaleAck, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
+		a.check(actx, call, "SUB-20/SUB-21", err, stomp.ErrStaleAck, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 	} else {
-		a.check(call, "SUB-19/SUB-21", err, stomp.ErrStaleAck, stomp.ErrClosed)
+		a.check(actx, call, "SUB-19/SUB-21", err, stomp.ErrStaleAck, stomp.ErrClosed)
 	}
 	if errors.Is(err, stomp.ErrStaleAck) {
 		a.mu.Lock()
@@ -584,14 +605,23 @@ func simulate(t *testing.T, cfg simConfig) simResult {
 		stomp.WriteTimeout(2*time.Second),
 		stomp.HandshakeTimeout(2*time.Second),
 		stomp.Backoff(50*time.Millisecond, 2*time.Second),
-		stomp.Logger(discardLogger()),
-		stomp.OnState(func(s stomp.State, err error) { w.logf("client state %v: %v", s, err) }),
 	)
 	cancelOpen()
 	if err != nil {
 		t.Fatalf("seed %d: Open: %v", cfg.seed, err)
 	}
-	w.client = c
+	var stateLog sync.WaitGroup
+	stateLog.Go(func() {
+		for {
+			ch, next := c.WatchState()
+			w.logf("client state %v: %v", ch.State, ch.Err)
+			if ch.State == stomp.Closed {
+				return
+			}
+			<-next
+		}
+	})
+	w.client, w.slots = c, len(consumers)
 	a := w.app
 
 	healed := make(chan struct{})
@@ -647,6 +677,7 @@ func simulate(t *testing.T, cfg simConfig) simResult {
 		a.violate("j", "CON-28", "Close returned %v", err)
 	}
 	cancelClose()
+	stateLog.Wait()
 	w.broker.stop()
 	w.net.stop()
 	w.broker.wg.Wait()
@@ -694,6 +725,112 @@ func (w *simWorld) unsettled(age time.Duration) []string {
 		if ok && time.Since(at) > age {
 			out = append(out, fmt.Sprintf("%s(%s on connection %d subscription %s, returned at %v)",
 				p.deliveryID, p.key, p.conn, p.sub, at.Sub(w.start).Round(time.Millisecond)))
+		}
+	}
+	return out
+}
+
+// awaitDelivered waits until ReadMessage has returned every message the
+// broker accepted and the broker has accepted nothing for 5 s, reporting
+// whether that happened by the deadline (property i).
+func (w *simWorld) awaitDelivered(deadline time.Time) bool {
+	a := w.app
+	lastAccepted, stableSince := -1, time.Now()
+	for {
+		accepted := w.acceptedKeys()
+		missing := a.missing(accepted)
+		if len(accepted) != lastAccepted {
+			lastAccepted, stableSince = len(accepted), time.Now()
+		}
+		if len(missing) == 0 && time.Since(stableSince) >= 5*time.Second {
+			return true
+		}
+		if time.Now().After(deadline) {
+			a.violate("i", "SUB-9/SUB-30/RCN-2", "%d of %d accepted messages never returned by ReadMessage by %v, e.g. %v; broker: %s",
+				len(missing), len(accepted), deadline.Sub(w.start).Round(time.Second), missing[:min(len(missing), 10)], w.broker.describe())
+			return false
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// checkProgress requires, once the backlog has drained on the healed
+// connection, that every consumer holds a subscription and that a Send, a
+// committed transaction and an AckWait are each confirmed by the broker. It
+// runs after the backlog because a consumer whose capacity is below the
+// broker's window overflows for as long as a backlog lasts.
+func (w *simWorld) checkProgress() {
+	c, a := w.client, w.app
+	for start := time.Now(); len(a.activeIDs()) != w.slots; time.Sleep(200 * time.Millisecond) {
+		if time.Since(start) > 30*time.Second {
+			a.violate("h", "SUB-4/SUB-17/RCN-2", "30s after the heal the consumers hold subscriptions %v; want %d", a.activeIDs(), w.slots)
+			break
+		}
+	}
+
+	n := 0
+	eventually := func(what, spec string, try func(ctx context.Context, key string) error) {
+		var err error
+		for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(200 * time.Millisecond) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			n++
+			err = try(ctx, "healed-"+strconv.Itoa(n))
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+		a.violate("h", spec, "%s did not succeed within 30s of the heal: %v", what, err)
+	}
+	send := func(ctx context.Context, key string) error {
+		err := c.Send(ctx, stomp.Outgoing{Destination: simQueue, Body: []byte(key)})
+		a.mu.Lock()
+		a.sends = append(a.sends, simSendRec{key, err})
+		a.mu.Unlock()
+		return err
+	}
+	eventually("Send", "SND-5", send)
+	eventually("a committed transaction", "TX-1/TX-2/TX-4", func(ctx context.Context, key string) error {
+		tx, err := c.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		rec := &simTxRec{id: tx.ID()}
+		err = tx.Send(ctx, stomp.Outgoing{Destination: simQueue, Body: []byte(key)})
+		rec.sends = append(rec.sends, simSendRec{key, err})
+		if err == nil {
+			err = tx.Commit(ctx)
+		}
+		rec.err = err
+		a.mu.Lock()
+		a.txs = append(a.txs, rec)
+		a.mu.Unlock()
+		return err
+	})
+	a.confirmAcks.Store(true)
+	eventually("AckWait", "SUB-20", func(ctx context.Context, key string) error {
+		if err := send(ctx, key); err != nil {
+			return err
+		}
+		for range 20 {
+			if a.ackConfirmed.Load() {
+				return nil
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return errors.New("no AckWait returned nil")
+	})
+}
+
+// unreturned lists the deliveries the broker holds on a live connection that
+// ReadMessage has not returned. The broker delivers a message again after a
+// NACK or a lost connection, so a key ReadMessage returned once does not show
+// that its later deliveries arrived.
+func (w *simWorld) unreturned() []string {
+	var out []string
+	for _, p := range w.broker.pendingLive() {
+		if !w.app.deliveryReturned(p.deliveryID) {
+			out = append(out, fmt.Sprintf("%s(%s on connection %d subscription %s)", p.deliveryID, p.key, p.conn, p.sub))
 		}
 	}
 	return out
@@ -879,23 +1016,9 @@ func (w *simWorld) checkLiveness(healAt time.Time) {
 		w.logf("connected %v after the heal", time.Since(healAt).Round(time.Millisecond))
 	}
 
-	deadline := healAt.Add(10 * time.Minute)
-	lastAccepted, stableSince := -1, time.Now()
-	for {
-		accepted := w.acceptedKeys()
-		missing := a.missing(accepted)
-		if len(accepted) != lastAccepted {
-			lastAccepted, stableSince = len(accepted), time.Now()
-		}
-		if len(missing) == 0 && time.Since(stableSince) >= 5*time.Second {
-			break
-		}
-		if time.Now().After(deadline) {
-			a.violate("i", "SUB-9/SUB-30/RCN-2", "%d of %d accepted messages never returned by ReadMessage 10 minutes after the heal, e.g. %v; broker: %s",
-				len(missing), len(accepted), missing[:min(len(missing), 10)], w.broker.describe())
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
+	if w.awaitDelivered(healAt.Add(10 * time.Minute)) {
+		w.checkProgress()
+		w.awaitDelivered(time.Now().Add(time.Minute))
 	}
 
 	for start := time.Now(); ; {
@@ -921,6 +1044,18 @@ func (w *simWorld) checkLiveness(healAt time.Time) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+
+	for start := time.Now(); ; {
+		lost := w.unreturned()
+		if len(lost) == 0 {
+			break
+		}
+		if time.Since(start) > 30*time.Second {
+			a.violate("i", "SUB-9", "%d deliveries on a live connection were never returned by ReadMessage, e.g. %v; broker: %s", len(lost), lost[:min(len(lost), 5)], w.broker.describe())
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // acknowledgeTx acknowledges m in a transaction, reporting whether a Commit
@@ -929,7 +1064,7 @@ func (w *simWorld) checkLiveness(healAt time.Time) {
 func (w *simWorld) acknowledgeTx(ctx context.Context, m stomp.Message, r *rand.Rand) bool {
 	a := w.app
 	tx, err := w.client.Begin(ctx)
-	a.check("Begin", "TX-1", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
+	a.check(ctx, "Begin", "TX-1", err, stomp.ErrOutcomeUnknown, stomp.ErrClosed, errServerAllowed)
 	if err != nil {
 		return false
 	}
@@ -938,13 +1073,13 @@ func (w *simWorld) acknowledgeTx(ctx context.Context, m stomp.Message, r *rand.R
 		call, ack = "Tx.Nack", tx.Nack
 	}
 	err = ack(ctx, m)
-	a.check(call, "TX-2/TX-5/SUB-21", err, stomp.ErrTxAborted, stomp.ErrStaleAck, stomp.ErrClosed)
+	a.check(ctx, call, "TX-2/TX-5/SUB-21", err, stomp.ErrTxAborted, stomp.ErrStaleAck, stomp.ErrClosed)
 	if r.IntN(4) == 0 {
-		a.check("Abort", "TX-4/TX-5", tx.Abort(ctx), stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
+		a.check(ctx, "Abort", "TX-4/TX-5", tx.Abort(ctx), stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
 		return false
 	}
 	commit := tx.Commit(ctx)
-	a.check("Commit", "TX-4/TX-5/TX-6", commit, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
+	a.check(ctx, "Commit", "TX-4/TX-5/TX-6", commit, stomp.ErrOutcomeUnknown, stomp.ErrTxAborted, stomp.ErrClosed, errServerAllowed)
 	if err != nil || commit != nil {
 		return false
 	}

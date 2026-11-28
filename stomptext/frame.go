@@ -189,6 +189,21 @@ func (f Frame) All() iter.Seq2[[]byte, []byte] {
 	}
 }
 
+// Headers returns every header entry in order, repeated ones included, as a
+// copy that does not share memory with the decoder. The entries share one
+// allocation, so keeping one keeps the text of all.
+func (f Frame) Headers() Headers {
+	if len(f.fields) == 0 {
+		return nil
+	}
+	head := string(f.raw[:f.body.lo])
+	hs := make(Headers, len(f.fields))
+	for i, h := range f.fields {
+		hs[i] = Header{Name: head[h.name.lo:h.name.hi], Value: head[h.value.lo:h.value.hi]}
+	}
+	return hs
+}
+
 // Body returns the frame body. It shares the frame's lifetime.
 func (f Frame) Body() []byte { return f.raw[f.body.lo:f.body.hi] }
 
@@ -205,31 +220,41 @@ func (f Frame) Clone() Frame {
 type Options = opts.Options
 
 // MaxFrameSize limits a frame, from the first command octet to the
-// terminating NUL, to n octets. The default is 4 MiB. It panics if n < 1.
+// terminating NUL, to n octets. The default is 4 MiB. A value below 1 is an invalid option
+// (ErrInvalidOption).
 func MaxFrameSize(n int) Options {
-	mustPositive("MaxFrameSize", n)
-	return opts.Func(func(s *opts.Struct) { s.MaxFrameSize = n })
+	return limit("MaxFrameSize", n, func(s *opts.Struct) { s.MaxFrameSize = n })
 }
 
 // MaxHeaderCount limits the number of header entries in a frame. The default
-// is 128. It panics if n < 1.
+// is 128. A value below 1 is an invalid option
+// (ErrInvalidOption).
 func MaxHeaderCount(n int) Options {
-	mustPositive("MaxHeaderCount", n)
-	return opts.Func(func(s *opts.Struct) { s.MaxHeaderCount = n })
+	return limit("MaxHeaderCount", n, func(s *opts.Struct) { s.MaxHeaderCount = n })
 }
 
 // MaxHeaderBytes limits the command line and header section of a frame to n
-// octets. The default is 64 KiB. It panics if n < 1.
+// octets. The default is 64 KiB. A value below 1 is an invalid option
+// (ErrInvalidOption).
 func MaxHeaderBytes(n int) Options {
-	mustPositive("MaxHeaderBytes", n)
-	return opts.Func(func(s *opts.Struct) { s.MaxHeaderBytes = n })
+	return limit("MaxHeaderBytes", n, func(s *opts.Struct) { s.MaxHeaderBytes = n })
 }
 
-func mustPositive(name string, n int) {
+func limit(name string, n int, set func(*opts.Struct)) Options {
 	if n < 1 {
-		panic(fmt.Sprintf("stomptext: %s(%d): must be at least 1", name, n))
+		return opts.Invalid("%s(%d): must be at least 1", name, n)
 	}
+	return opts.Func(set)
 }
+
+// ErrInvalidOption is wrapped by the error that reports an option given a
+// value it rejects. The function the option was passed to returns it; a
+// Decoder returns it from ReadFrame.
+var ErrInvalidOption = opts.ErrInvalid
+
+// ErrUnknownVersion is wrapped by the error that reports a Version other than
+// Version11 and Version12.
+var ErrUnknownVersion = errors.New("unknown version")
 
 // Errors wrapped by SyntacticError and returned by AppendFrame.
 var (
@@ -248,11 +273,11 @@ var (
 
 // SyntacticError reports a decoding error and the input offset where it was detected.
 type SyntacticError struct {
+	// Err is one of the Err* values of this package.
+	Err error
 	// ByteOffset is the offset, from the start of the decoder's input, of the
 	// octet at which the error was detected.
 	ByteOffset int64
-	// Err is one of the Err* values of this package.
-	Err error
 }
 
 func (e *SyntacticError) Error() string {

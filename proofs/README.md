@@ -19,10 +19,10 @@ The Go tests find the oracle at `proofs/.lake/build/bin/stomp-oracle`, or at the
 |---|---|
 | `TestLeanOracleDecodeAgrees` | 4000 inputs: encoded frames with heart-beats, hand-built frames, mutations and random octets, in both versions |
 | `TestLeanOracleEncodeAgrees` | 3000 `AppendFrame` calls, valid and invalid |
-| `TestLeanOracleSessionTracesAgree` | 600 traces, about 9500 steps: two fixed traces (a second `Disconnect`; a finished handle after `Begin` reuses its id) and random traces of 1 to 30 calls |
+| `TestLeanOracleSessionTracesAgree` | 600 traces, about 9500 steps: three fixed traces (a second `Disconnect`; a finished handle after `Begin` reuses its id; an acknowledgement for an earlier subscription whose id was reused, SUB-31) and random traces of 1 to 30 calls |
 | `TestLeanOracleNegotiateAgrees` | 2000 `Negotiate` calls |
 
-The Go decoder runs with every frame limit at `math.MaxInt`, because the model leaves the limits out.
+The Go decoder runs with every frame limit at `math.MaxInt`, because the model leaves the limits out. A `content-length` too large for an `int` still fails in Go with `ErrFrameTooLarge` (FRM-33), where the model waits for more input; the generated inputs stay below that.
 
 ## Layout
 
@@ -160,7 +160,7 @@ Pending kinds are `send`, `subscribe`, `unsubscribe`, `ack`, `disconnect`, `begi
 ## Modelling choices
 
 - **Whole-input decoding.** `decodeFrame` takes the whole remaining input. It does not model the streaming buffer of `stomptext.Decoder`; the existing fuzz test checks that chunking does not change what is decoded (FRM-4).
-- **No frame limits.** `MaxFrameSize`, `MaxHeaderCount` and `MaxHeaderBytes` are left out. The oracle tests run Go with every limit at `math.MaxInt`.
+- **No frame limits.** `MaxFrameSize`, `MaxHeaderCount` and `MaxHeaderBytes` are left out. The oracle tests run Go with every limit at `math.MaxInt`, which leaves one difference: a `content-length` of `math.MaxInt` minus the header section or more is `ErrFrameTooLarge` in Go (FRM-33) and `unexpected-eof` in the model. The test inputs carry no such length.
 - **Session strings.** Session ids, headers and receipt ids are Lean `String` values, where Go has byte strings. The traces use ASCII only, where the two agree.
 - **Received frames.** The session model takes a received frame as a command and a header list. The Go test builds each one with `AppendFrame` and the `Decoder`.
 - **Durations.** `negotiate` uses `Int` nanoseconds, as `time.Duration` does. `backoffCeil` uses naturals; for `base ≥ 1` and `max < 2⁶³`, the range `stomp.Backoff` accepts, Go's shifts compute the same ceiling (see `Stomp/Backoff.lean`).

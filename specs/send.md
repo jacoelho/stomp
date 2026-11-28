@@ -69,3 +69,8 @@ Case: Send during a 2-second reconnect backoff with a 5-second context.
 
 Rule: The caller must not modify Outgoing.Body until Send returns; the client does not retain it afterwards.
 Case: a caller reuses its buffer after Send returns.
+
+## SND-15 Invalid message and the Client's state
+
+Assumed: Send and Tx.Send check the message (SND-4, SND-10, SND-12) before the state of the Client, its session or the transaction, so an invalid message fails at once whatever that state.
+Case: Send with an empty Destination during a reconnect backoff returns ErrInvalidRequest without waiting for the next session, and after Close returns ErrInvalidRequest, not ErrClosed (TestSendChecksItsMessageWhateverTheClientState).

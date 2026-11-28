@@ -91,6 +91,8 @@ run mutant-discardlive NoUnpermittedDiscard Spec "$safety" FALSE "$one" "$none" 
 run safety-early-delivery pass Spec "$safety" FALSE "$one" "$none" 2 FALSE TRUE none FALSE TRUE
 run probe-confirmed-by-message ProbeConfirmedByMessage Spec "INVARIANT ProbeConfirmedByMessage" FALSE "$one" "$none" 1 FALSE TRUE none FALSE TRUE
 run mutant-dropconfirmed NoUnpermittedDiscard Spec "$safety" FALSE "$one" "$none" 1 FALSE FALSE dropconfirmed FALSE TRUE
+run safety-early-delivery-close pass Spec "$safety" FALSE "$one" "$none" 2 TRUE TRUE none FALSE TRUE
+run mutant-dropclosed NoUnpermittedDiscard Spec "$safety" FALSE "$one" "$none" 1 TRUE FALSE dropclosed FALSE TRUE
 run mutant-dialafterclose StateFrozenAfterClose Spec "$safety" TRUE "$one" "$none" 1 TRUE FALSE dialafterclose
 run mutant-nobeginguard NoSessionAfterClose Spec "$safety" TRUE "$one" "$none" 1 TRUE FALSE nobeginguard
 

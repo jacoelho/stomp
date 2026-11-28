@@ -3,7 +3,10 @@ The Client's lifecycle as client.go keeps it under `c.mu`: `c.life`, the
 `State` it reports, whether a session runs (`c.sess ≠ nil`), and whether a
 handshake has completed that supervise has not yet passed to `beginSession`.
 Each event is one critical section; `step` returns `none` when the code
-cannot reach that section in the given state.
+cannot reach that section in the given state. One guard is stricter than the
+code: a handshake that completes after Close began is `none` here, and in
+client.go it completes and `beginSession` closes its connection. Both end in
+the same state.
 -/
 
 namespace Stomp.Lifecycle
@@ -13,7 +16,7 @@ inductive Life where
   | running | closing | closed
   deriving DecidableEq, Repr
 
-/-- `stomp.State`, the state OnState and `Client.State` report. -/
+/-- `stomp.State`, the state WatchState and `Client.State` report. -/
 inductive Reported where
   | connecting | connected | waiting | closed
   deriving DecidableEq, Repr

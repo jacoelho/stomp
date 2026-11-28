@@ -168,9 +168,9 @@ const (
 
 // Pending is a frame awaiting its RECEIPT.
 type Pending struct {
-	Kind Kind
 	Sub  string // subscription id for subscribe, unsubscribe and ack
 	Tx   string // transaction id for begin, commit and abort
+	Kind Kind
 }
 
 type sub struct {
@@ -181,17 +181,17 @@ type sub struct {
 
 // Session is the state of one connected session.
 type Session struct {
-	gen      uint64
-	ver      stomptext.Version
 	subs     map[string]*sub
 	txs      map[string]uint64 // open transactions: id to the sequence number of the Begin that opened it
 	receipts map[string]Pending
+	scratch  stomptext.Headers // Headers of the last SEND, ACK or NACK built (see Frame)
+	gen      uint64
 	next     uint64
 	nextTx   uint64
 	nextSub  uint64
+	ver      stomptext.Version
 	// disconnecting is set once DISCONNECT is built; no frame may follow it (spec DISCONNECT).
 	disconnecting bool
-	scratch       stomptext.Headers // Headers of the last SEND, ACK or NACK built (see Frame)
 }
 
 func (s *Session) headers() stomptext.Headers {
@@ -233,7 +233,7 @@ func (s *Session) Send(m Outgoing) (Frame, string, error) {
 	if s.disconnecting {
 		return Frame{}, "", ErrDisconnecting
 	}
-	hs, err := sendHeaders(s.headers(), m)
+	hs, err := s.sendHeaders(m)
 	if err != nil {
 		return Frame{}, "", err
 	}
@@ -249,7 +249,7 @@ func (s *Session) SendTx(tx TxHandle, m Outgoing) (Frame, error) {
 	if err := s.checkTx(tx); err != nil {
 		return Frame{}, err
 	}
-	hs, err := sendHeaders(s.headers(), m)
+	hs, err := s.sendHeaders(m)
 	if err != nil {
 		return Frame{}, err
 	}
@@ -259,17 +259,27 @@ func (s *Session) SendTx(tx TxHandle, m Outgoing) (Frame, error) {
 	return Frame{Command: stomptext.Send, Headers: hs, Body: m.Body}, nil
 }
 
-// sendHeaders validates m and returns the client's own SEND headers.
-func sendHeaders(hs stomptext.Headers, m Outgoing) (stomptext.Headers, error) {
+// Check reports why m can never be sent, whatever the session
+// (specs/send.md SND-4, SND-10, SND-12).
+func (m Outgoing) Check() error {
 	if m.Destination == "" {
-		return nil, fmt.Errorf("%w: empty destination", ErrInvalidRequest)
+		return fmt.Errorf("%w: empty destination", ErrInvalidRequest)
 	}
 	if err := checkReserved(m.Headers, reservedSend); err != nil {
-		return nil, err
+		return err
 	}
 	if m.Text && bytes.IndexByte(m.Body, 0) >= 0 {
-		return nil, ErrTextHasNUL
+		return ErrTextHasNUL
 	}
+	return nil
+}
+
+// sendHeaders checks m and returns the client's own SEND headers.
+func (s *Session) sendHeaders(m Outgoing) (stomptext.Headers, error) {
+	if err := m.Check(); err != nil {
+		return nil, err
+	}
+	hs := s.headers()
 	hs = append(hs, stomptext.Header{Name: "destination", Value: m.Destination})
 	if m.ContentType != "" {
 		hs = append(hs, stomptext.Header{Name: "content-type", Value: m.ContentType})
@@ -342,10 +352,10 @@ func (s *Session) Unsubscribe(id string) (Frame, string, error) {
 
 // AckHandle identifies an acknowledgeable message.
 type AckHandle struct {
-	Gen uint64
 	Sub string
-	Seq uint64 // Event.Seq of the delivery
 	ID  string // the MESSAGE "ack" header in 1.2, "message-id" in 1.1 (SUB-27)
+	Gen uint64
+	Seq uint64 // Event.Seq of the delivery
 }
 
 // Ack builds an ACK or NACK frame; with wait it carries a receipt.
@@ -405,8 +415,8 @@ func (s *Session) ackHeaders(h AckHandle) (stomptext.Headers, error) {
 // TxHandle identifies one Begin in session Gen. Seq distinguishes a
 // transaction from a later one that reuses its id.
 type TxHandle struct {
-	Gen uint64
 	ID  string
+	Gen uint64
 	Seq uint64
 }
 
@@ -473,13 +483,13 @@ func (s *Session) End(id string) {
 
 // Event is the outcome of a received frame.
 type Event struct {
-	Kind    EventKind
 	Sub     string  // EventDeliver: subscription id
-	Seq     uint64  // EventDeliver: the subscription's sequence number in this session (AckHandle.Seq)
 	AckID   string  // EventDeliver: acknowledgement id (AckHandle.ID)
 	Receipt string  // EventReceipt, EventError: receipt id
 	Pending Pending // EventReceipt, EventError with a known receipt
-	Known   bool    // EventError: Receipt matched a pending frame
+	Seq     uint64  // EventDeliver: the subscription's sequence number in this session (AckHandle.Seq)
+	Kind    EventKind
+	Known   bool // EventError: Receipt matched a pending frame
 }
 
 // EventKind classifies Event.

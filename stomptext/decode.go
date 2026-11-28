@@ -2,6 +2,7 @@ package stomptext
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,32 +22,32 @@ const growAhead = 4 << 20
 //
 // A Decoder is not safe for concurrent use.
 type Decoder struct {
-	r   io.Reader
-	lim opts.Struct
-	ver Version
-
-	buf        []byte
-	start, end int   // unread octets are buf[start:end]
-	base       int64 // input offset of buf[0]
+	r          io.Reader
 	rerr       error // error returned by r, reported once buffered octets are used
 	err        error // sticky error returned by ReadFrame
-
-	fields []field
-	cur    pending
+	buf        []byte
+	fields     []field
+	cur        pending
+	lim        opts.Struct
+	start, end int   // unread octets are buf[start:end]
+	base       int64 // input offset of buf[0]
+	ver        Version
 }
 
 // pending is the progress on the frame starting at buf[start], so octets are
 // scanned once however the input is split across reads.
 type pending struct {
+	cmd       Command
 	headScan  int // next octet to examine for the end of the header section
 	lineStart int
 	headEnd   int // first body octet; 0 until the header section is complete
 	cl        int // content-length, or -1 when absent
 	bodyScan  int // next octet to examine for NUL when cl is -1
-	cmd       Command
 }
 
-// NewDecoder returns a Decoder reading from r.
+var errNoReader = errors.New("stomptext: Decoder has no reader")
+
+// NewDecoder returns a Decoder reading from r, as Reset describes.
 func NewDecoder(r io.Reader, options ...Options) *Decoder {
 	d := new(Decoder)
 	d.Reset(r, options...)
@@ -54,18 +55,26 @@ func NewDecoder(r io.Reader, options ...Options) *Decoder {
 }
 
 // Reset discards buffered state and reads STOMP 1.2 frames from r with the
-// given options.
+// given options. After an invalid option ReadFrame returns an error wrapping
+// ErrInvalidOption.
 func (d *Decoder) Reset(r io.Reader, options ...Options) {
 	*d = Decoder{r: r, lim: opts.Resolve(options), ver: Version12, buf: d.buf[:0], fields: d.fields[:0]}
+	if d.lim.Err != nil {
+		d.err = fmt.Errorf("stomptext: %w", d.lim.Err)
+	}
 	d.buf = d.buf[:cap(d.buf)]
 }
 
 // SetVersion sets the protocol version of the frames read after it, including
 // octets already buffered. A new Decoder reads 1.2, whose rules also accept the
-// CONNECTED frame of a 1.1 server. It panics on an unknown version.
+// CONNECTED frame of a 1.1 server. After an unknown version ReadFrame returns
+// an error wrapping ErrUnknownVersion.
 func (d *Decoder) SetVersion(v Version) {
 	if !v.known() {
-		panic(fmt.Sprintf("stomptext: SetVersion(%v)", v))
+		if d.err == nil {
+			d.err = fmt.Errorf("stomptext: SetVersion(%v): %w", v, ErrUnknownVersion)
+		}
+		return
 	}
 	d.ver = v
 }
@@ -160,6 +169,9 @@ func (d *Decoder) skipEOL() error {
 func (d *Decoder) fill() error {
 	if d.rerr != nil {
 		return d.endErr()
+	}
+	if d.r == nil {
+		return errNoReader
 	}
 	if d.end == len(d.buf) || d.frameRunsPastBuffer() {
 		d.makeRoom()

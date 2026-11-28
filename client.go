@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand/v2"
 	"net"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,28 +20,26 @@ import (
 // Client is a STOMP connection that reconnects until Close. It is safe for
 // concurrent use.
 type Client struct {
-	dial DialFunc
-	o    opts.Struct
-	log  *slog.Logger
-
-	stop context.CancelFunc
-	wg   sync.WaitGroup
-	done chan struct{}
-
-	mu        sync.Mutex
-	state     State
-	sess      *session.Session // nil between sessions
-	wbuf      []byte           // frames buffered for the current session's writer
-	wake      chan struct{}    // signals the writer; capacity 1
-	drained   chan struct{}    // closed when the writer takes wbuf
-	up        chan struct{}    // closed while a session runs
+	fault     error // internal failure that ends the current session; see failSessionLocked
+	err       error
+	up        chan struct{} // closed while a session runs
 	waiters   map[string]chan error
-	subs      map[string]*Subscription // active subscriptions, replayed on reconnect
+	done      chan struct{}
+	dial      DialFunc
+	sess      *session.Session // nil between sessions
+	stop      context.CancelFunc
+	wake      chan struct{}               // signals the writer; capacity 1
+	drained   chan struct{}               // closed when the writer takes wbuf
+	subs      map[string]*Subscription    // active subscriptions, replayed on reconnect
+	latest    atomic.Pointer[stateRecord] // written under mu, read without it
+	wbuf      []byte                      // frames buffered for the current session's writer
+	o         opts.Struct
+	wg        sync.WaitGroup
 	nextSubID uint64
 	nextTxID  uint64
 	gen       uint64
+	mu        sync.Mutex // guards every field except dial, o, stop, wg and done
 	life      lifecycle
-	err       error
 }
 
 // lifecycle is whether the Client accepts work. It moves only forward:
@@ -61,13 +57,20 @@ const (
 
 // Open connects and returns once the first session is established, retrying
 // with backoff until ctx ends or MaxAttempts is reached. A broker ERROR during
-// the handshake is returned at once as a *ServerError.
+// the handshake is returned at once as a *ServerError. An option given a value
+// it rejects, or a nil option, makes Open return an error wrapping
+// ErrInvalidOption without dialing; a nil dial returns ErrInvalidRequest.
 func Open(ctx context.Context, dial DialFunc, options ...Options) (*Client, error) {
+	if dial == nil {
+		return nil, fmt.Errorf("%w: nil DialFunc", ErrInvalidRequest)
+	}
 	o := opts.Resolve(options)
+	if o.Err != nil {
+		return nil, fmt.Errorf("stomp: %w", o.Err)
+	}
 	c := &Client{
 		dial:    dial,
 		o:       o,
-		log:     o.Logger,
 		done:    make(chan struct{}),
 		wake:    make(chan struct{}, 1),
 		drained: make(chan struct{}),
@@ -75,9 +78,7 @@ func Open(ctx context.Context, dial DialFunc, options ...Options) (*Client, erro
 		waiters: map[string]chan error{},
 		subs:    map[string]*Subscription{},
 	}
-	if c.log == nil {
-		c.log = slog.Default()
-	}
+	c.latest.Store(&stateRecord{change: StateChange{State: Connecting}, next: make(chan struct{})})
 	var r retry
 	l, err := c.establish(ctx, &r)
 	if err != nil {
@@ -103,10 +104,30 @@ func (c *Client) Err() error {
 }
 
 // State returns the current connection state.
-func (c *Client) State() State {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
+func (c *Client) State() State { return c.latest.Load().change.State }
+
+// StateChange is one change of a Client's connection state. Err is why the
+// Client left its previous state: the failure that ended a session or a
+// connection attempt, or the reason the Client stopped. It is nil when nothing
+// failed.
+type StateChange struct {
+	Err   error
+	State State
+}
+
+// WatchState returns the latest change of the Client's state and a channel
+// that is closed when the state changes again. A caller that is slower than
+// the changes sees the latest one and misses those in between. The state does
+// not change after Closed, so that change's channel is never closed.
+func (c *Client) WatchState() (StateChange, <-chan struct{}) {
+	l := c.latest.Load()
+	return l.change, l.next
+}
+
+// stateRecord is immutable; next is closed when a later record replaces it.
+type stateRecord struct {
+	next   chan struct{}
+	change StateChange
 }
 
 // Close sends DISCONNECT and waits for its receipt until ctx ends, then closes
@@ -130,18 +151,22 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.life = closing
 	var wait receipt
+	var failed error
 	if c.sess != nil {
 		f, r, err := c.sess.Disconnect()
 		if err != nil {
-			panic(fmt.Sprintf("stomp: DISCONNECT built twice: %v", err))
+			failed = fmt.Errorf("stomp: internal: DISCONNECT: %w", err)
+		} else if failed = c.bufferLocked(f); failed == nil {
+			wait = c.waitLocked(r)
 		}
-		c.mustAppendLocked(f)
-		wait = c.waitLocked(r)
 	}
 	c.mu.Unlock()
 	err := wait.wait(ctx)
 	c.stop()
 	c.wg.Wait()
+	if failed != nil {
+		return failed
+	}
 	return err
 }
 
@@ -155,10 +180,12 @@ func (c *Client) Version() Version {
 	return c.sess.Version()
 }
 
-// Send sends m and waits for the broker's receipt.
+// Send sends m and waits for the broker's receipt. A message that can never
+// be sent, such as one without a destination, fails at once, whatever the
+// Client's state.
 func (c *Client) Send(ctx context.Context, m Outgoing) error {
-	out := session.Outgoing{Destination: m.Destination, ContentType: m.ContentType, Headers: m.Headers, Body: m.Body, Text: m.Text}
-	_, wait, err := enqueue(c, ctx, len(m.Body), nil, func(s *session.Session) (session.Frame, string, struct{}, error) {
+	out := session.Outgoing(m)
+	_, wait, err := enqueue(c, ctx, len(m.Body), nil, out.Check, func(s *session.Session) (session.Frame, string, struct{}, error) {
 		f, r, err := s.Send(out)
 		return f, r, struct{}{}, err
 	})
@@ -174,22 +201,37 @@ func (c *Client) Send(ctx context.Context, m Outgoing) error {
 // and for buffer space, bounded by ctx. A frame bound to an earlier session
 // passes the error to report while disconnected as noSession; with nil,
 // enqueue waits for a session.
-func enqueue[T any](c *Client, ctx context.Context, size int, noSession error, build func(*session.Session) (session.Frame, string, T, error)) (T, receipt, error) {
+//
+// check, when not nil, reports why the request can never succeed, whatever the
+// Client's state. build makes the same check, so a request that builds at once
+// is checked once; enqueue runs check before it waits and before it returns
+// any other error, and returns its error first (specs/send.md SND-15).
+func enqueue[T any](c *Client, ctx context.Context, size int, noSession error, check func() error, build func(*session.Session) (session.Frame, string, T, error)) (T, receipt, error) {
 	var zero T
-	if err := ctx.Err(); err != nil {
+	checked := check == nil
+	fail := func(err error) (T, receipt, error) {
+		if !checked {
+			checked = true
+			if cerr := check(); cerr != nil {
+				err = cerr
+			}
+		}
 		return zero, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
 	}
 	c.mu.Lock()
 	for {
 		if c.life != running {
 			c.mu.Unlock()
-			return zero, nil, ErrClosed
+			return fail(ErrClosed)
 		}
 		var ch chan struct{}
 		switch {
 		case c.sess == nil && noSession != nil:
 			c.mu.Unlock()
-			return zero, nil, noSession
+			return fail(noSession)
 		case c.sess == nil:
 			ch = c.up
 		case len(c.wbuf) > 0 && len(c.wbuf)+size+frameOverhead > c.o.WriteBufferLimit:
@@ -199,6 +241,12 @@ func enqueue[T any](c *Client, ctx context.Context, size int, noSession error, b
 			break
 		}
 		c.mu.Unlock()
+		if !checked {
+			checked = true
+			if err := check(); err != nil {
+				return zero, nil, err
+			}
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -211,9 +259,12 @@ func enqueue[T any](c *Client, ctx context.Context, size int, noSession error, b
 	f, r, v, err := build(c.sess)
 	if err != nil {
 		c.mu.Unlock()
+		return fail(err)
+	}
+	if err := c.bufferLocked(f); err != nil {
+		c.mu.Unlock()
 		return zero, nil, err
 	}
-	c.mustAppendLocked(f)
 	var wait receipt
 	if r != "" {
 		wait = c.waitLocked(r)
@@ -226,16 +277,33 @@ func enqueue[T any](c *Client, ctx context.Context, size int, noSession error, b
 // WriteBufferLimit before the frame is built.
 const frameOverhead = 512
 
-// mustAppendLocked buffers a frame for the writer. The session builds frames
-// only from input it validated, and the session state a frame records is
-// already committed, so a frame that fails to encode is a bug in this module
-// (TestFramesBuiltFromAcceptedHeadersEncode) and panics at its caller.
-func (c *Client) mustAppendLocked(f session.Frame) {
+// bufferLocked buffers a frame for the writer. The session builds frames only
+// from input it validated (TestFramesBuiltFromAcceptedHeadersEncode), and the
+// session state a frame records is already committed. A frame that fails to
+// encode therefore leaves the session ahead of the broker: bufferLocked ends
+// the session with the error it returns (specs/connection.md CON-33).
+func (c *Client) bufferLocked(f session.Frame) error {
 	b, err := f.Append(c.wbuf, c.sess.Version())
 	if err != nil {
-		panic(fmt.Sprintf("stomp: internal: %s frame not encodable: %v", f.Command, err))
+		err = fmt.Errorf("stomp: internal: %s frame not encodable: %w", f.Command, err)
+		c.failSessionLocked(err)
+		return err
 	}
 	c.wbuf = b
+	c.wakeWriter()
+	return nil
+}
+
+// failSessionLocked ends the current session with err: its writer returns the
+// first such error, and the session ends as for any other failure.
+func (c *Client) failSessionLocked(err error) {
+	if c.fault == nil {
+		c.fault = err
+	}
+	c.wakeWriter()
+}
+
+func (c *Client) wakeWriter() {
 	select {
 	case c.wake <- struct{}{}:
 	default:
@@ -309,7 +377,7 @@ func (c *Client) Subscribe(ctx context.Context, r SubscribeRequest) (*Subscripti
 			r.Headers = append(r.Headers, Header{Name: h, Value: strconv.Itoa(r.Capacity)})
 		}
 	}
-	s, wait, err := enqueue(c, ctx, 0, nil, func(sess *session.Session) (session.Frame, string, *Subscription, error) {
+	s, wait, err := enqueue(c, ctx, 0, nil, nil, func(sess *session.Session) (session.Frame, string, *Subscription, error) {
 		f, rc, err := c.subscribeLocked(sess, &r, mode)
 		if err != nil {
 			return f, rc, nil, err
@@ -385,7 +453,9 @@ func (c *Client) unsubscribeLocked(s *Subscription, err error) (string, error) {
 	f, r, uerr := c.sess.Unsubscribe(s.id)
 	switch {
 	case uerr == nil:
-		c.mustAppendLocked(f)
+		if err := c.bufferLocked(f); err != nil {
+			return "", err
+		}
 		return r, nil
 	case errors.Is(uerr, session.ErrDisconnecting):
 		c.sess.End(s.id)
@@ -394,15 +464,15 @@ func (c *Client) unsubscribeLocked(s *Subscription, err error) (string, error) {
 	return "", fmt.Errorf("stomp: internal: subscription %q held by the client but not active in its session: %w", s.id, uerr)
 }
 
+// setStateLocked records a state change. Once Close has begun it records only
+// Closed (specs/reconnect.md RCN-16).
 func (c *Client) setStateLocked(st State, err error) {
-	if c.state == st {
+	previous := c.latest.Load()
+	if previous.change.State == st || (c.life != running && st != Closed) {
 		return
 	}
-	c.state = st
-	c.log.Info("stomp state", "state", st, "err", err)
-	if c.o.OnState != nil {
-		c.o.OnState(int(st), err)
-	}
+	c.latest.Store(&stateRecord{change: StateChange{State: st, Err: err}, next: make(chan struct{})})
+	close(previous.next)
 }
 
 // retry is the reconnect progress that establish and the supervisor share,
@@ -447,7 +517,6 @@ func (c *Client) establish(ctx context.Context, r *retry) (link, error) {
 		if gaveUp := c.failed(r, err); gaveUp != nil {
 			return link{}, gaveUp
 		}
-		c.log.Warn("stomp connect failed", "attempt", r.failures, "err", err)
 		if !c.backoff(ctx, &r.exp, err) {
 			return link{}, fmt.Errorf("stomp: connect: %w", errors.Join(ctx.Err(), err))
 		}
@@ -498,6 +567,9 @@ func (c *Client) connect(ctx context.Context, attempt int) (link, error) {
 	hctx, cancel := context.WithTimeout(ctx, c.o.HandshakeTimeout)
 	defer cancel()
 	conn, err := c.dial(hctx, attempt)
+	if err == nil && conn == nil {
+		err = errors.New("the DialFunc returned neither a connection nor an error")
+	}
 	if err != nil {
 		return link{}, fmt.Errorf("stomp: dial: %w", err)
 	}
@@ -527,7 +599,7 @@ func (c *Client) handshake(conn net.Conn) (link, error) {
 		return link{}, fmt.Errorf("stomp: write CONNECT: %w", err)
 	}
 	act := &activityReader{r: conn}
-	dec := stomptext.NewDecoder(act, frameLimits(c.o)...)
+	dec := stomptext.NewDecoder(act, c.o)
 	reply, err := dec.ReadFrame()
 	if err != nil {
 		return link{}, fmt.Errorf("stomp: read CONNECTED: %w", err)
@@ -541,14 +613,6 @@ func (c *Client) handshake(conn net.Conn) (link, error) {
 	}
 	dec.SetVersion(acc.Version)
 	return link{conn: conn, dec: dec, act: act, acc: acc}, nil
-}
-
-func frameLimits(o opts.Struct) []stomptext.Options {
-	return []stomptext.Options{
-		stomptext.MaxFrameSize(o.MaxFrameSize),
-		stomptext.MaxHeaderCount(o.MaxHeaderCount),
-		stomptext.MaxHeaderBytes(o.MaxHeaderBytes),
-	}
 }
 
 // activityReader records when octets last arrived, for receive liveness
@@ -567,33 +631,9 @@ func (a *activityReader) Read(p []byte) (int, error) {
 }
 
 func serverError(f stomptext.Frame) *ServerError {
-	e := &ServerError{Headers: ownHeaders(f), Body: append([]byte(nil), f.Body()...)}
+	e := &ServerError{Headers: f.Headers(), Body: append([]byte(nil), f.Body()...)}
 	e.Message, _ = e.Headers.Get("message")
 	return e
-}
-
-// ownHeaders copies a frame's headers into one string allocation.
-func ownHeaders(f stomptext.Frame) Headers {
-	n := 0
-	for k, v := range f.All() {
-		n += len(k) + len(v)
-	}
-	var sb strings.Builder
-	sb.Grow(n)
-	for k, v := range f.All() {
-		sb.Write(k)
-		sb.Write(v)
-	}
-	text := sb.String()
-	hs := make(Headers, 0, f.HeaderCount())
-	pos := 0
-	for k, v := range f.All() {
-		name := text[pos : pos+len(k)]
-		pos += len(k)
-		hs = append(hs, Header{Name: name, Value: text[pos : pos+len(v)]})
-		pos += len(v)
-	}
-	return hs
 }
 
 // supervise runs sessions until Close or a terminal error, then finalises the Client.
@@ -606,7 +646,6 @@ func (c *Client) supervise(ctx context.Context, l link, sess *session.Session, r
 		if ctx.Err() != nil || !c.isRunning() {
 			break
 		}
-		c.log.Warn("stomp session ended", "err", cause)
 		if time.Since(started) >= c.o.MaxBackoff {
 			r = retry{}
 		} else if gaveUp := c.failed(&r, cause); gaveUp != nil {
@@ -665,14 +704,18 @@ func (c *Client) beginSession(l link) *session.Session {
 	defer c.mu.Unlock()
 	c.gen++
 	sess := session.New(c.gen, l.acc)
-	c.sess = sess
+	c.sess, c.fault = sess, nil
 	c.wbuf = c.wbuf[:0]
 	for _, s := range c.subs {
 		f, _, err := sess.Subscribe(s.id, s.req.Destination, s.mode, s.req.Headers)
-		if err != nil {
-			panic(fmt.Sprintf("stomp: replaying %q into a new session: %v", s.id, err))
+		if err == nil {
+			if err = c.bufferLocked(f); err != nil {
+				sess.End(s.id)
+			}
 		}
-		c.mustAppendLocked(f)
+		if err != nil {
+			c.removeLocked(s, fmt.Errorf("stomp: internal: replaying subscription %q into a new session: %w", s.id, err))
+		}
 	}
 	close(c.up)
 	c.setStateLocked(Connected, nil)
@@ -702,6 +745,9 @@ func (c *Client) runSession(ctx context.Context, l link, sess *session.Session) 
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.fault != nil && !errors.Is(cause, c.fault) {
+		cause = errors.Join(cause, c.fault)
+	}
 	c.sess = nil
 	c.up = make(chan struct{})
 	for r, ch := range c.waiters {
@@ -715,9 +761,7 @@ func (c *Client) runSession(ctx context.Context, l link, sess *session.Session) 
 	}
 	close(c.drained)
 	c.drained = make(chan struct{})
-	if c.life == running {
-		c.setStateLocked(Waiting, cause)
-	}
+	c.setStateLocked(Waiting, cause)
 	return cause
 }
 
@@ -729,7 +773,7 @@ func (c *Client) readLoop(sess *session.Session, dec *stomptext.Decoder) error {
 		}
 		var msg Message
 		if f.Command() == stomptext.Message {
-			msg = Message{Headers: ownHeaders(f)}
+			msg = Message{Headers: f.Headers()}
 			msg.Destination, _ = msg.Headers.Get("destination")
 			msg.ID, _ = msg.Headers.Get("message-id")
 		}
@@ -752,7 +796,8 @@ func (c *Client) receive(sess *session.Session, f stomptext.Frame, msg Message) 
 		if s == nil {
 			return fmt.Errorf("stomp: internal: the session delivered to subscription %q, which the client no longer holds", ev.Sub)
 		}
-		msg.owner, msg.auto, msg.sub, msg.seq, msg.ack, msg.gen = c, s.req.Ack == AckAuto, ev.Sub, ev.Seq, ev.AckID, sess.Gen()
+		msg.owner, msg.auto = c, s.req.Ack == AckAuto
+		msg.ack = session.AckHandle{Gen: sess.Gen(), Sub: ev.Sub, Seq: ev.Seq, ID: ev.AckID}
 		s.confirmed = true
 		if !s.push(msg, f.Body()) {
 			if _, err := c.unsubscribeLocked(s, ErrOverflow); err != nil {
@@ -760,7 +805,6 @@ func (c *Client) receive(sess *session.Session, f stomptext.Frame, msg Message) 
 			}
 		}
 	case session.EventDiscard:
-		c.log.Debug("stomp MESSAGE discarded unacknowledged", "subscription", ev.Sub, "message-id", msg.ID)
 	case session.EventReceipt:
 		if ev.Pending.Kind == session.KindSubscribe {
 			if s := c.subs[ev.Pending.Sub]; s != nil {
@@ -799,13 +843,16 @@ func (c *Client) writeLoop(conn net.Conn, hb session.Heartbeat, act *activityRea
 	}
 	for {
 		c.mu.Lock()
-		batch := c.wbuf
+		fault, batch := c.fault, c.wbuf
 		c.wbuf = spare[:0]
 		if len(batch) > 0 {
 			close(c.drained)
 			c.drained = make(chan struct{})
 		}
 		c.mu.Unlock()
+		if fault != nil {
+			return fault
+		}
 		if len(batch) > 0 {
 			if err := write(batch); err != nil {
 				return err

@@ -96,6 +96,44 @@ func TestReceiveRoutesBySubscriptionHeader(t *testing.T) {
 	}
 }
 
+func TestReceiveRejectsFramesABrokerNeverSendsInASession(t *testing.T) {
+	for _, cmd := range []stomptext.Command{
+		stomptext.Connected, stomptext.Connect, stomptext.Stomp, stomptext.Send, stomptext.Subscribe,
+		stomptext.Unsubscribe, stomptext.Ack, stomptext.Nack, stomptext.Begin, stomptext.Commit,
+		stomptext.Abort, stomptext.Disconnect,
+	} {
+		s := session.New(1, v12)
+		if ev, err := s.Receive(decode(t, string(cmd)+"\n\n\x00")); !errors.Is(err, session.ErrProtocol) {
+			t.Errorf("Receive(%s) = %+v, %v; want ErrProtocol (CON-23)", cmd, ev, err)
+		}
+	}
+}
+
+func TestFailedSendKeepsTheHeadersOfTheFrameBuiltBeforeIt(t *testing.T) {
+	s := session.New(1, v12)
+	_, tx, _, err := s.Begin("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, _, err := s.Send(session.Outgoing{Destination: "/q", ContentType: "text/plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := slices.Clone(built.Headers)
+	if _, _, err := s.Send(session.Outgoing{}); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("Send without destination: %v; want ErrInvalidRequest", err)
+	}
+	if !slices.Equal(built.Headers, want) {
+		t.Errorf("headers after a failed Send = %q; want %q", built.Headers, want)
+	}
+	if _, err := s.SendTx(tx, session.Outgoing{}); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("SendTx without destination: %v; want ErrInvalidRequest", err)
+	}
+	if !slices.Equal(built.Headers, want) {
+		t.Errorf("headers after a failed SendTx = %q; want %q", built.Headers, want)
+	}
+}
+
 func TestUnsubscribeDrainsUntilReceipt(t *testing.T) {
 	s := session.New(1, v12)
 	s.Subscribe("a", "/q", session.Client, nil)

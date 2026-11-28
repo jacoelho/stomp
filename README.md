@@ -23,6 +23,8 @@ if err != nil {
 }
 ```
 
+The library never panics. An option given a value it rejects, such as a negative `MaxAttempts`, makes `Open` return an error wrapping `ErrInvalidOption` before it dials.
+
 The client holds one connection at a time. It calls its `DialFunc` once per connection attempt, passing the number of consecutive failed attempts before this one. `TCP` dials the address at that position in its list, wrapping round, so with the two addresses above:
 
 - The client never connects to both. The first attempt dials `broker-a`.
@@ -216,7 +218,7 @@ The client writes these SEND headers itself, then yours from `Outgoing.Headers`,
 | `receipt` | Always, so `Send` can wait for the broker. |
 | `transaction` | On `Tx.Send`. |
 
-Setting any of these names in `Outgoing.Headers` fails with `ErrReservedHeader`; the client never overrides or drops a header you pass. The client sets nothing else, delivery headers included. Artemis delivered messages sent without one as `persistent:false`, and as `persistent:true` with it. On Artemis, set `persistent:true` when a message must survive a broker restart:
+Setting any of these names in `Outgoing.Headers` fails with `ErrReservedHeader`; the client never overrides or drops a header you pass. `Send` and `Tx.Send` check the message first, so an invalid one fails at once with its own error, whatever the state of the client or the transaction. The client sets nothing else, delivery headers included. Artemis delivered messages sent without one as `persistent:false`, and as `persistent:true` with it. On Artemis, set `persistent:true` when a message must survive a broker restart:
 
 ```go
 err := c.Send(ctx, stomp.Outgoing{
@@ -292,17 +294,24 @@ Whether an unacknowledged message survives a connection loss depends on the dest
 
 ### Watch the connection
 
-`State` returns `Connecting`, `Connected`, `Waiting` or `Closed`. The client reports `Connected` only while a session runs. The `OnState` option registers a function the client calls on every change. The client calls it while holding its lock, so the function must not block or call the client:
+`State` returns `Connecting`, `Connected`, `Waiting` or `Closed`, without waiting for anything the client is doing. The client reports `Connected` only while a session runs.
+
+`WatchState` returns the latest state change, with the error that caused it, and a channel that is closed when the state changes again:
 
 ```go
-var connected atomic.Bool
-c, err := stomp.Open(ctx, dial, stomp.OnState(func(st stomp.State, err error) {
-	connected.Store(st == stomp.Connected)
-	if err != nil {
-		log.Printf("stomp %s: %v", st, err)
+go func() {
+	for {
+		change, next := c.WatchState()
+		log.Printf("stomp %s: %v", change.State, change.Err)
+		if change.State == stomp.Closed {
+			return
+		}
+		<-next
 	}
-}))
+}()
 ```
+
+The client keeps only the latest change and never waits for a watcher, so any number of goroutines may watch. A watcher slower than the changes sees the latest one and misses those in between. The state does not change after `Closed`, so stop there: that change's channel is never closed.
 
 `Done` is closed when the client has stopped for good. `Err` then returns `ErrClosed` after `Close`, or the error that stopped it.
 
@@ -339,7 +348,7 @@ if err := c.Close(closeCtx); err != nil && !errors.Is(err, stomp.ErrOutcomeUnkno
 - `ErrOutcomeUnknown` when its context or the connection ended first;
 - a `*ServerError` when the broker answered DISCONNECT with ERROR.
 
-After `Close`, calls return `ErrClosed`. A second `Close` returns nil. Messages the application did not acknowledge stay unacknowledged at the broker.
+After `Close`, calls that pass their own checks return `ErrClosed`. A second `Close` returns nil. Messages the application did not acknowledge stay unacknowledged at the broker.
 
 ## Design
 

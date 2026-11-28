@@ -64,7 +64,7 @@ func (h *recordHandler) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
-func TestSessionTransitionsLogToSlogDefault(t *testing.T) {
+func TestClientWritesNothingToSlogDefault(t *testing.T) {
 	h := &recordHandler{}
 	prev := slog.Default()
 	slog.SetDefault(slog.New(h))
@@ -79,8 +79,8 @@ func TestSessionTransitionsLogToSlogDefault(t *testing.T) {
 	})
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !slices.Contains(h.msgs, "stomp session ended") {
-		t.Errorf("slog.Default records = %q; want %q without a Logger option (CON-22)", h.msgs, "stomp session ended")
+	if len(h.msgs) != 0 {
+		t.Errorf("slog.Default records = %q; want none (CON-22)", h.msgs)
 	}
 }
 
@@ -588,16 +588,7 @@ func TestHandshakeTimeoutDefault(t *testing.T) {
 
 func TestSilentBrokerEndsTheSessionWithErrHeartbeatTimeout(t *testing.T) {
 	eachVersion(t, func(t *testing.T, b *broker) {
-		var mu sync.Mutex
-		var waiting []error
-		onState := stomp.OnState(func(s stomp.State, err error) {
-			if s == stomp.Waiting {
-				mu.Lock()
-				waiting = append(waiting, err)
-				mu.Unlock()
-			}
-		})
-		c, p, _ := openHandshake(t, b, "1000,0", stomp.Heartbeat(0, time.Second), stomp.Backoff(time.Hour, time.Hour), onState)
+		c, p, _ := openHandshake(t, b, "1000,0", stomp.Heartbeat(0, time.Second), stomp.Backoff(time.Hour, time.Hour))
 		start := time.Now()
 		time.Sleep(1900 * time.Millisecond)
 		if s := c.State(); s != stomp.Connected {
@@ -606,11 +597,9 @@ func TestSilentBrokerEndsTheSessionWithErrHeartbeatTimeout(t *testing.T) {
 		<-p.frames
 		ended := time.Since(start)
 		synctest.Wait()
-		mu.Lock()
-		got := slices.Clone(waiting)
-		mu.Unlock()
-		if len(got) != 1 || !errors.Is(got[0], stomp.ErrHeartbeatTimeout) || ended != 2*time.Second {
-			t.Errorf("Waiting causes %v, connection closed after %v; want one ErrHeartbeatTimeout after 2s, twice the receive interval (CON-10)", got, ended)
+		got, _ := c.WatchState()
+		if got.State != stomp.Waiting || !errors.Is(got.Err, stomp.ErrHeartbeatTimeout) || ended != 2*time.Second {
+			t.Errorf("Client %v (%v), connection closed after %v; want waiting with ErrHeartbeatTimeout after 2s, twice the receive interval (CON-10)", got.State, got.Err, ended)
 		}
 		closeClient(t, c, nil)
 	})
@@ -696,4 +685,91 @@ func TestCapacityBytesDefaultIs16MiB(t *testing.T) {
 		}
 		closeClient(t, c, p)
 	})
+}
+
+func TestSendChecksItsMessageWhateverTheClientState(t *testing.T) {
+	invalid := []struct {
+		name string
+		m    stomp.Outgoing
+		want error
+	}{
+		{"an empty destination", stomp.Outgoing{Body: []byte("x")}, stomp.ErrInvalidRequest},
+		{"a reserved header", stomp.Outgoing{Destination: "/q", Headers: stomp.Headers{{Name: "receipt", Value: "r"}}}, stomp.ErrReservedHeader},
+		{"NUL in a text body", stomp.Outgoing{Destination: "/q", Body: []byte("a\x00b"), Text: true}, stomp.ErrTextHasNUL},
+	}
+	states := []struct {
+		name string
+		// enter returns the peer still connected, if any.
+		enter      func(*testing.T, *broker, *stomp.Client, *peer, *stomp.Tx) *peer
+		endedCtx   bool
+		reconnects bool
+	}{
+		{name: "between sessions", enter: func(_ *testing.T, _ *broker, _ *stomp.Client, p *peer, _ *stomp.Tx) *peer {
+			p.conn.Close()
+			synctest.Wait()
+			return nil
+		}},
+		{name: "after Close", enter: func(t *testing.T, _ *broker, c *stomp.Client, p *peer, _ *stomp.Tx) *peer {
+			closeClient(t, c, p)
+			return nil
+		}},
+		{name: "in the session after the transaction's", reconnects: true, enter: func(_ *testing.T, b *broker, _ *stomp.Client, p *peer, _ *stomp.Tx) *peer {
+			p.conn.Close()
+			next := b.accept()
+			next.handshake("0,0")
+			synctest.Wait()
+			return next
+		}},
+		{name: "with an ended context", endedCtx: true, enter: func(_ *testing.T, _ *broker, _ *stomp.Client, p *peer, _ *stomp.Tx) *peer {
+			return p
+		}},
+		{name: "after Commit", enter: func(t *testing.T, _ *broker, _ *stomp.Client, p *peer, tx *stomp.Tx) *peer {
+			done := make(chan error, 1)
+			go func() { done <- tx.Commit(t.Context()) }()
+			p.receipt(p.expect(stomptext.Commit))
+			if err := <-done; err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			return p
+		}},
+	}
+	for _, state := range states {
+		t.Run(state.name, func(t *testing.T) {
+			eachVersion(t, func(t *testing.T, b *broker) {
+				backoff := time.Hour
+				if state.reconnects {
+					backoff = time.Second
+				}
+				c, p := open(t, b, stomp.Backoff(backoff, backoff))
+				tx, _ := begin(t, c, p)
+				connected := state.enter(t, b, c, p, tx)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if state.endedCtx {
+					cancel()
+				}
+				calls := []struct {
+					name string
+					send func(context.Context, stomp.Outgoing) error
+				}{{"Send", c.Send}, {"Tx.Send", tx.Send}}
+				for _, tt := range invalid {
+					for _, call := range calls {
+						done := make(chan error, 1)
+						go func() { done <- call.send(ctx, tt.m) }()
+						synctest.Wait()
+						select {
+						case err := <-done:
+							if !errors.Is(err, tt.want) {
+								t.Errorf("%s with %s = %v; want %v (SND-15)", call.name, tt.name, err, tt.want)
+							}
+						default:
+							t.Errorf("%s with %s is still waiting; want %v at once (SND-15)", call.name, tt.name, tt.want)
+						}
+					}
+				}
+				cancel()
+				closeClient(t, c, connected)
+			})
+		})
+	}
 }

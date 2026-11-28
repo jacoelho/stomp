@@ -22,7 +22,7 @@ type Tx struct {
 
 // Begin starts a transaction and waits for the broker's receipt.
 func (c *Client) Begin(ctx context.Context) (*Tx, error) {
-	h, wait, err := enqueue(c, ctx, 0, nil, func(s *session.Session) (session.Frame, string, session.TxHandle, error) {
+	h, wait, err := enqueue(c, ctx, 0, nil, nil, func(s *session.Session) (session.Frame, string, session.TxHandle, error) {
 		c.nextTxID++
 		f, h, r, err := s.Begin(fmt.Sprintf("tx-%d", c.nextTxID))
 		return f, r, h, err
@@ -50,17 +50,19 @@ func (c *Client) abandon(h session.TxHandle) {
 		// The session already ended the transaction or is disconnecting: nothing to abort.
 		return
 	}
-	c.mustAppendLocked(f)
+	// A frame that fails to encode ends the session, which reports the error.
+	_ = c.bufferLocked(f)
 }
 
 // ID returns the transaction id sent to the broker.
 func (t *Tx) ID() string { return t.h.ID }
 
 // Send sends m in the transaction. It returns once the frame is buffered;
-// Commit confirms it.
+// Commit confirms it. A message that can never be sent fails at once, as in
+// Client.Send.
 func (t *Tx) Send(ctx context.Context, m Outgoing) error {
-	out := session.Outgoing{Destination: m.Destination, ContentType: m.ContentType, Headers: m.Headers, Body: m.Body, Text: m.Text}
-	return t.buffer(ctx, len(m.Body), func(s *session.Session) (session.Frame, error) { return s.SendTx(t.h, out) })
+	out := session.Outgoing(m)
+	return t.buffer(ctx, len(m.Body), out.Check, func(s *session.Session) (session.Frame, error) { return s.SendTx(t.h, out) })
 }
 
 // Ack acknowledges m in the transaction. It returns once the frame is buffered.
@@ -76,15 +78,19 @@ func (t *Tx) ack(ctx context.Context, m Message, nack bool) error {
 	if m.auto {
 		return ErrAutoAck
 	}
-	h := session.AckHandle{Gen: m.gen, Sub: m.sub, Seq: m.seq, ID: m.ack}
-	return t.buffer(ctx, 0, func(s *session.Session) (session.Frame, error) { return s.AckTx(t.h, h, nack) })
+	return t.buffer(ctx, 0, nil, func(s *session.Session) (session.Frame, error) { return s.AckTx(t.h, m.ack, nack) })
 }
 
-func (t *Tx) buffer(ctx context.Context, size int, build func(*session.Session) (session.Frame, error)) error {
+func (t *Tx) buffer(ctx context.Context, size int, check func() error, build func(*session.Session) (session.Frame, error)) error {
 	if t.finished.Load() {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
 		return ErrTxDone
 	}
-	_, _, err := enqueue(t.c, ctx, size, ErrTxAborted, func(s *session.Session) (session.Frame, string, struct{}, error) {
+	_, _, err := enqueue(t.c, ctx, size, ErrTxAborted, check, func(s *session.Session) (session.Frame, string, struct{}, error) {
 		f, err := build(s)
 		return f, "", struct{}{}, err
 	})
@@ -102,7 +108,7 @@ func (t *Tx) finish(ctx context.Context, abort bool) error {
 	if t.finished.Load() {
 		return ErrTxDone
 	}
-	_, wait, err := enqueue(t.c, ctx, 0, ErrTxAborted, func(s *session.Session) (session.Frame, string, struct{}, error) {
+	_, wait, err := enqueue(t.c, ctx, 0, ErrTxAborted, nil, func(s *session.Session) (session.Frame, string, struct{}, error) {
 		f, r, err := s.Finish(t.h, abort)
 		if err == nil {
 			t.finished.Store(true)

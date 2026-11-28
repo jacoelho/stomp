@@ -99,8 +99,9 @@ Case: NewDecoder called with no options.
 
 ## FRM-20 Invalid limit option
 
-Rule: A limit option given a value below 1 panics when the option is created.
-Case: `stomptext.MaxFrameSize(0)`.
+Rule: A limit option given a value below 1 changes no limit and is an invalid option: the Decoder it is passed to returns an error wrapping ErrInvalidOption from every ReadFrame until Reset, and stomp.Open returns it without dialing (CON-33).
+Case: `stomptext.NewDecoder(r, stomptext.MaxFrameSize(0))`.
+Rejected: panicking when the option is created (CON-33) | an error result on NewDecoder, which every caller would handle for a mistake only a caller passing options can make | treating a value below 1 as the default, which hides the mistake
 
 ## FRM-21 Error position
 
@@ -139,7 +140,7 @@ Case: an ACK frame with body `x`.
 
 ## FRM-28 Lent frame lifetime
 
-Rule: A Frame from ReadFrame is valid until the next ReadFrame or Reset; Clone returns an independent copy.
+Rule: A Frame from ReadFrame is valid until the next ReadFrame or Reset; Clone returns an independent copy of the frame, and Headers of its header entries.
 Case: a caller keeps frame 1 and reads frame 2.
 
 ## FRM-29 Header whitespace
@@ -182,3 +183,14 @@ Case: one 1 MiB frame, then 64-octet frames: the buffer stays about 1 MiB and la
 Rule: When a frame's declared length does not fit the buffer, each growth reaches the frame's length, limited to the larger of twice the buffer and the octets received plus 4 MiB, and never past max(MaxFrameSize, 4096).
 Case: MaxFrameSize(math.MaxInt) and a SEND declaring content-length:1000000000000000000 whose first 5000 body octets arrive: the buffer grows to about 4 MiB, not to the declared length, and EOF then gives io.ErrUnexpectedEOF. With the default limits, a SEND declaring 4194000 octets of which 4 KiB arrive makes the decoder allocate about 4 MiB.
 Rejected: Allocating only as octets arrive, which copies a large frame once per doubling | Growing to the declared length without a bound, which lets a declared length force an allocation as large as MaxFrameSize allows, without limit when MaxFrameSize is unlimited
+
+## FRM-37 Re-encoding a decoded frame
+
+Rule: Frame.AppendTo appends what AppendFrame appends for the frame's command, its header entries in order and its body, in the version given, and fails as AppendFrame fails, appending nothing.
+Case: a 1.2 MESSAGE with an escaped header and a content-length body decodes and re-encodes to the same octets; a 1.1 CONNECTED whose header value holds CR fails to encode in 1.2.
+
+## FRM-38 Unknown version
+
+Rule: A Version other than Version11 and Version12 is an error wrapping ErrUnknownVersion: AppendFrame and Frame.AppendTo return it, appending nothing, and after Decoder.SetVersion is given one, ReadFrame fails until Reset, with this error unless the Decoder had already failed.
+Case: `stomptext.AppendFrame(dst, 13, stomptext.Send, nil, nil)` returns dst and the error.
+Rejected: panicking (CON-33) | an error result on SetVersion, a second place a Decoder reports a configuration mistake beside ReadFrame (FRM-20)

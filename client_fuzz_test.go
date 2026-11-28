@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -199,8 +198,6 @@ func (b *chaosBroker) drop() {
 	}
 }
 
-func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
-
 // clientRun holds what the application observed.
 type clientRun struct {
 	t    *testing.T
@@ -292,7 +289,7 @@ func (r *clientRun) consume(ctx context.Context, s *stomp.Subscription, how byte
 func runClientChaos(t *testing.T, ver string, seed uint64, ops []byte) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newChaosBroker(t, ver, seed)
-		c, err := stomp.Open(t.Context(), b.dial, stomp.Logger(discardLogger()), stomp.Backoff(10*time.Millisecond, time.Second))
+		c, err := stomp.Open(t.Context(), b.dial, stomp.Backoff(10*time.Millisecond, time.Second))
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}

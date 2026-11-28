@@ -7,13 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jacoelho/stomp"
+	"github.com/jacoelho/stomp/stomptext"
 )
 
 func brokerAddr() string {
@@ -345,14 +348,111 @@ func TestArtemisTopicKeepsEveryMessageBeyondCapacity(t *testing.T) {
 	}
 }
 
-func TestArtemisLateMessageAfterOverflowUnsubscribeKeepsTheSession(t *testing.T) {
-	var ended atomic.Int64
-	c := openBroker(t, stomp.OnState(func(s stomp.State, err error) {
-		if s == stomp.Waiting {
-			ended.Add(1)
-			t.Logf("session ended: %v", err)
+// lateMessages counts the MESSAGE frames a broker sends for a subscription
+// after its RECEIPT for that subscription's UNSUBSCRIBE.
+type lateMessages struct {
+	mu           sync.Mutex
+	unsubscribes map[string]string // receipt id of an UNSUBSCRIBE to its subscription id
+	ended        map[string]bool   // subscriptions whose UNSUBSCRIBE the broker confirmed
+	late         int
+	decoded      sync.WaitGroup
+}
+
+func (l *lateMessages) count() int {
+	l.decoded.Wait()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.late
+}
+
+func (l *lateMessages) dial(ctx context.Context, attempt int) (net.Conn, error) {
+	conn, err := stomp.TCP(brokerAddr())(ctx, attempt)
+	if err != nil {
+		return nil, err
+	}
+	fromBroker, tee := io.Pipe()
+	l.decoded.Go(func() {
+		dec := stomptext.NewDecoder(fromBroker)
+		for {
+			f, err := dec.ReadFrame()
+			if err != nil {
+				_, _ = io.Copy(io.Discard, fromBroker)
+				return
+			}
+			l.mu.Lock()
+			switch f.Command() {
+			case stomptext.Receipt:
+				id, _ := f.Header("receipt-id")
+				if sub, ok := l.unsubscribes[string(id)]; ok {
+					l.ended[sub] = true
+				}
+			case stomptext.Message:
+				if sub, _ := f.Header("subscription"); l.ended[string(sub)] {
+					l.late++
+				}
+			}
+			l.mu.Unlock()
 		}
-	}))
+	})
+	return &observedConn{Conn: conn, l: l, tee: tee}, nil
+}
+
+type observedConn struct {
+	net.Conn
+	l   *lateMessages
+	tee *io.PipeWriter
+}
+
+func (c *observedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		_, _ = c.tee.Write(p[:n])
+	}
+	if err != nil {
+		c.tee.Close()
+	}
+	return n, err
+}
+
+// Write relies on the Client writing whole frames in each call.
+func (c *observedConn) Write(p []byte) (int, error) {
+	dec := stomptext.NewDecoder(bytes.NewReader(p))
+	for {
+		f, err := dec.ReadFrame()
+		if err != nil {
+			break
+		}
+		if f.Command() == stomptext.Unsubscribe {
+			id, _ := f.Header("id")
+			receipt, _ := f.Header("receipt")
+			c.l.mu.Lock()
+			c.l.unsubscribes[string(receipt)] = string(id)
+			c.l.mu.Unlock()
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *observedConn) Close() error {
+	c.tee.Close()
+	return c.Conn.Close()
+}
+
+func TestArtemisLateMessageAfterOverflowUnsubscribeKeepsTheSession(t *testing.T) {
+	observed := &lateMessages{unsubscribes: map[string]string{}, ended: map[string]bool{}}
+	openCtx, cancelOpen := context.WithTimeout(t.Context(), 30*time.Second)
+	c, err := stomp.Open(openCtx, observed.dial, stomp.Login("admin", "admin"))
+	cancelOpen()
+	if err != nil {
+		t.Fatalf("Open %s: %v", brokerAddr(), err)
+	}
+	_, sessionEnded := c.WatchState()
+	closeClient := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c.Close(ctx)
+	}
+	defer closeClient()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	anycastSub := stomp.Headers{{Name: "subscription-type", Value: "ANYCAST"}}
@@ -381,7 +481,16 @@ func TestArtemisLateMessageAfterOverflowUnsubscribeKeepsTheSession(t *testing.T)
 			}
 		}
 	}
-	if n := ended.Load(); n != 0 {
-		t.Errorf("%d sessions ended over 60 overflow UNSUBSCRIBE cycles; want 0 (SUB-2)", n)
+	select {
+	case <-sessionEnded:
+		ch, _ := c.WatchState()
+		t.Errorf("the first session ended over 60 overflow UNSUBSCRIBE cycles; the Client is %v (%v); want one session throughout (SUB-2)", ch.State, ch.Err)
+	default:
 	}
+	closeClient()
+	late := observed.count()
+	if late == 0 {
+		t.Skip("the broker sent no MESSAGE after an UNSUBSCRIBE receipt in 60 cycles, so SUB-2 was not exercised")
+	}
+	t.Logf("%d MESSAGE frames arrived after their subscription's UNSUBSCRIBE receipt", late)
 }

@@ -28,7 +28,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"slices"
 	"time"
@@ -54,6 +53,7 @@ var (
 	ErrReservedHeader     = session.ErrReservedHeader
 	ErrTextHasNUL         = session.ErrTextHasNUL
 	ErrInvalidRequest     = session.ErrInvalidRequest
+	ErrInvalidOption      = opts.ErrInvalid
 	ErrDuplicateID        = session.ErrDuplicateID
 	ErrTxAborted          = session.ErrTxAborted
 	ErrTxDone             = session.ErrTxDone
@@ -69,16 +69,14 @@ const (
 )
 
 // Versions sets the protocol versions offered to the broker; each session uses
-// the one the broker chooses. The default offers 1.1 and 1.2. It panics when
-// given no version or an unknown one.
-func Versions(vs ...Version) Options {
-	if len(vs) == 0 {
-		panic("stomp: Versions with no version")
-	}
+// the one the broker chooses. The default offers 1.1 and 1.2. A version other
+// than V11 and V12 is an invalid option (ErrInvalidOption).
+func Versions(v Version, more ...Version) Options {
+	vs := append([]Version{v}, more...)
 	set := make([]uint8, 0, len(vs))
 	for _, v := range vs {
 		if v != V11 && v != V12 {
-			panic(fmt.Sprintf("stomp: Versions(%v)", v))
+			return opts.Invalid("Versions(%v): unknown version", v)
 		}
 		if !slices.Contains(set, uint8(v)) {
 			set = append(set, uint8(v))
@@ -129,12 +127,12 @@ func ClientID(id string) Options { return opts.Func(func(s *opts.Struct) { s.Cli
 //
 // Artemis counts its window, consumer-window-size, in bytes, so PrefetchHeader
 // does not apply to it; set consumer-window-size in SubscribeRequest.Headers. An
-// empty name, the default, writes no header. PrefetchHeader panics on a name
-// the client writes itself, such as id or ack.
+// empty name, the default, writes no header. A name the client writes itself,
+// such as id or ack, is an invalid option (ErrInvalidOption).
 func PrefetchHeader(name string) Options {
 	if name != "" {
 		if err := session.CheckSubscribeHeaders(Headers{{Name: name}}); err != nil {
-			panic(fmt.Sprintf("stomp: PrefetchHeader(%q): %v", name, err))
+			return opts.Invalid("PrefetchHeader(%q): %v", name, err)
 		}
 	}
 	return opts.Func(func(s *opts.Struct) { s.PrefetchHeader = name })
@@ -145,68 +143,64 @@ func VirtualHost(host string) Options { return opts.Func(func(s *opts.Struct) { 
 
 // Heartbeat sets the heart-beat intervals offered to the broker: how often the
 // client can send and how often it wants to receive. Zero disables a
-// direction. The default is 10 seconds each. It panics on negative values.
+// direction. The default is 10 seconds each. A negative interval is an
+// invalid option (ErrInvalidOption).
 func Heartbeat(send, expect time.Duration) Options {
 	if send < 0 || expect < 0 {
-		panic("stomp: Heartbeat with a negative interval")
+		return opts.Invalid("Heartbeat(%v, %v): negative interval", send, expect)
 	}
 	return opts.Func(func(s *opts.Struct) { s.HeartbeatSend, s.HeartbeatExpect = send, expect })
 }
 
-// HandshakeTimeout bounds each dial and CONNECT exchange. The default is 10 seconds.
+// HandshakeTimeout bounds each dial and CONNECT exchange. The default is 10
+// seconds. A d below 1 is an invalid option (ErrInvalidOption).
 func HandshakeTimeout(d time.Duration) Options {
-	mustPositive("HandshakeTimeout", d)
+	if d < 1 {
+		return opts.Invalid("HandshakeTimeout(%v): must be positive", d)
+	}
 	return opts.Func(func(s *opts.Struct) { s.HandshakeTimeout = d })
 }
 
 // WriteTimeout bounds each write to the transport; exceeding it ends the
-// session. The default is 10 seconds.
+// session. The default is 10 seconds. A d below 1 is an invalid option
+// (ErrInvalidOption).
 func WriteTimeout(d time.Duration) Options {
-	mustPositive("WriteTimeout", d)
+	if d < 1 {
+		return opts.Invalid("WriteTimeout(%v): must be positive", d)
+	}
 	return opts.Func(func(s *opts.Struct) { s.WriteTimeout = d })
 }
 
 // WriteBufferLimit bounds the octets buffered for the writer; calls wait,
 // bounded by their context, while it is full. ReadMessage's automatic
 // acknowledgements, one per message stored, do not wait and may exceed it.
-// The default is 1 MiB.
+// The default is 1 MiB. An n below 1 is an invalid option (ErrInvalidOption).
 func WriteBufferLimit(n int) Options {
-	mustPositive("WriteBufferLimit", time.Duration(n))
+	if n < 1 {
+		return opts.Invalid("WriteBufferLimit(%d): must be positive", n)
+	}
 	return opts.Func(func(s *opts.Struct) { s.WriteBufferLimit = n })
 }
 
 // Backoff sets the reconnection delay: attempt n waits a random duration up to
-// min(max, base·2ⁿ). The defaults are 100 ms and 30 seconds.
+// min(max, base·2ⁿ). The defaults are 100 ms and 30 seconds. A base or max
+// below 1 is an invalid option (ErrInvalidOption).
 func Backoff(base, max time.Duration) Options {
-	mustPositive("Backoff base", base)
-	mustPositive("Backoff max", max)
+	if base < 1 || max < 1 {
+		return opts.Invalid("Backoff(%v, %v): both must be positive", base, max)
+	}
 	return opts.Func(func(s *opts.Struct) { s.BaseBackoff, s.MaxBackoff = base, max })
 }
 
 // MaxAttempts ends the Client after n consecutive failed connection attempts.
 // A session that ends before lasting MaxBackoff counts as a failed attempt;
 // one that lasts longer starts the count over. The default, 0, retries until
-// Close.
+// Close. A negative n is an invalid option (ErrInvalidOption).
 func MaxAttempts(n int) Options {
 	if n < 0 {
-		panic("stomp: MaxAttempts with a negative count")
+		return opts.Invalid("MaxAttempts(%d): negative count", n)
 	}
 	return opts.Func(func(s *opts.Struct) { s.MaxAttempts = n })
-}
-
-// Logger sets the logger for session transitions. The default is slog.Default().
-func Logger(l *slog.Logger) Options { return opts.Func(func(s *opts.Struct) { s.Logger = l }) }
-
-// OnState registers a function called synchronously on every state change,
-// while the Client holds its lock. It must not block or call the Client.
-func OnState(f func(State, error)) Options {
-	return opts.Func(func(s *opts.Struct) { s.OnState = func(st int, err error) { f(State(st), err) } })
-}
-
-func mustPositive(name string, d time.Duration) {
-	if d < 1 {
-		panic("stomp: " + name + " must be positive")
-	}
 }
 
 // State is the Client's connection state.
@@ -241,15 +235,12 @@ func (s State) String() string {
 // lasted MaxBackoff (specs/reconnect.md RCN-17).
 type DialFunc func(ctx context.Context, attempt int) (net.Conn, error)
 
-// TCP returns a DialFunc that dials addrs[attempt % len(addrs)]: the first
-// address after a session that lasted, and the next address after each failed
-// attempt. It never moves off a broker whose sessions last. To spread clients
-// across brokers, shuffle addrs before calling TCP. It panics if addrs is
-// empty.
-func TCP(addrs ...string) DialFunc {
-	if len(addrs) == 0 {
-		panic("stomp: TCP with no addresses")
-	}
+// TCP returns a DialFunc that cycles through addr and more by attempt: the
+// first address after a session that lasted, and the next address after each
+// failed attempt. It never moves off a broker whose sessions last. To spread
+// clients across brokers, shuffle the addresses before calling TCP.
+func TCP(addr string, more ...string) DialFunc {
+	addrs := append([]string{addr}, more...)
 	return func(ctx context.Context, attempt int) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", addrs[attempt%len(addrs)])
@@ -304,7 +295,11 @@ type SubscribeRequest struct {
 	// SUB-49); generated ids are never reused.
 	ID          string
 	Destination string
-	Ack         AckMode
+	// Headers are written after the client's own; id, destination, ack,
+	// receipt and content-length are reserved. Broker flow control goes here, for example
+	// Artemis "consumer-window-size" or RabbitMQ "prefetch-count".
+	Headers Headers
+	Ack     AckMode
 	// Capacity is the number of queued messages at which EndOnOverflow ends
 	// the subscription, and the window PrefetchHeader writes; the default is
 	// 256. Without either option it bounds nothing.
@@ -323,23 +318,15 @@ type SubscribeRequest struct {
 	// the client queues every message it receives, and memory is bounded only
 	// by the broker's window (specs/subscribe.md SUB-8, SUB-45).
 	EndOnOverflow bool
-	// Headers are written after the client's own; id, destination, ack and
-	// receipt are reserved. Broker flow control goes here, for example
-	// Artemis "consumer-window-size" or RabbitMQ "prefetch-count".
-	Headers Headers
 }
 
 // Message is a received message, owned by the caller.
 type Message struct {
+	owner       *Client
 	Destination string
 	ID          string // the message-id header
 	Headers     Headers
 	Body        []byte
-
-	owner *Client
-	auto  bool // acknowledged by ReadMessage
-	sub   string
-	seq   uint64
-	ack   string
-	gen   uint64
+	ack         session.AckHandle
+	auto        bool // acknowledged by ReadMessage
 }

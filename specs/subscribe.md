@@ -9,7 +9,7 @@ Case: two subscriptions to `/queue/a` and a MESSAGE with `subscription:sub-1`.
 
 ## SUB-2 MESSAGE for a subscription the session does not hold
 
-Rule: A MESSAGE naming a subscription the session does not hold is discarded unacknowledged and logged at debug level; the session continues.
+Rule: A MESSAGE naming a subscription the session does not hold is discarded unacknowledged; the session continues.
 Case: Artemis 2.44 sent RECEIPT for an UNSUBSCRIBE and then a MESSAGE for that subscription, in about one of three cycles under a logging proxy.
 
 ## SUB-3 Subscription id
@@ -191,8 +191,8 @@ Case: PrefetchHeader("prefetch-count") and Capacity 0 writes prefetch-count:256.
 
 ## SUB-37 PrefetchHeader names
 
-Rule: PrefetchHeader panics on a header name Subscribe reserves (SUB-6); an empty name writes no header.
-Case: PrefetchHeader("ack") panics.
+Rule: PrefetchHeader given a header name Subscribe reserves (SUB-6) is an invalid option (CON-33); an empty name writes no header.
+Case: Open with PrefetchHeader("ack") returns ErrInvalidOption.
 
 ## SUB-42 MESSAGE larger than MaxFrameSize
 

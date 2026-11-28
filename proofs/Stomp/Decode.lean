@@ -3,7 +3,8 @@ import Stomp.Escape
 /-!
 Whole-input decoding: `Decoder.ReadFrame` (stomptext/decode.go) applied to an
 input that is entirely available. Frame limits are not modelled: the oracle
-tests run the Go decoder with every limit at `math.MaxInt`.
+tests run the Go decoder with every limit at `math.MaxInt`, and with no
+`content-length` that an `int` cannot hold, which Go rejects (FRM-33).
 -/
 
 namespace Stomp

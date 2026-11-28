@@ -60,8 +60,10 @@ Rejected: A handshake ERROR on a reconnect is retried with backoff.
 
 ## RCN-12 State reporting
 
-Rule: Each state transition calls OnState synchronously, under the Client lock, so the callback must not block or call the Client.
-Case: Connected to Waiting after a reset.
+Rule: Client.WatchState returns the latest change of the Client's state, with the error that caused it, and a channel that is closed when the state changes again. The Client keeps only the latest change: a caller slower than the changes misses those in between. Any number of callers may watch, and the Client never waits for one. The state does not change after Closed, so that change's channel is never closed. A Client starts in Connecting. No Client exists until Open returns one: an Open that fails reports only through its error. State and WatchState read one atomic record without taking the Client lock.
+Case: a session reset, the backoff, a reconnect and Close: WatchState returns Connected, Waiting with an error, Connecting, Connected, Closed with an error, and each change closes the channel returned with the one before.
+Case: three goroutines waiting on the channel returned while Connected are all woken by Close.
+Rejected: an OnState callback run under the Client lock, which stalls every Send and receive while it runs and deadlocks when it calls the Client | calling the callback after the lock is released, which still lets it delay reconnection and deadlock on Close | a caller-supplied channel, which blocks the Client when full or, with a non-blocking send, drops the newest change | an unbounded queue with a goroutine per watch to deliver it, as in etcd's client: a goroutine and unbounded memory to keep a history that a state report does not need | one channel of the 16 latest changes: a capacity chosen without a requirement, one receiver only, and a second representation of the state beside the one State reads | an Open option that hands out a watch before Open returns, which shows failed attempts while Open is still retrying, at the cost of a watch that outlives a failed Open | gRPC's WaitForStateChange as it stands, which carries no cause
 
 ## RCN-13 Close during backoff
 
@@ -81,11 +83,10 @@ Case: the broker resets the connection; State reports Waiting while Version retu
 ## RCN-16 No Closing state
 
 Rule: State has no Closing value; once Close begins, State keeps the value it had until Closed.
-Case: OnState reports Connected then Closed for a Close against a running session; StateFrozenAfterClose checks it in the TLA+ model.
+Case: while Close waits for its DISCONNECT receipt, a session that ends records no Waiting: WatchState returns Connected until it returns Closed (TestOnceCloseBeginsOnlyClosedIsRecorded); StateFrozenAfterClose checks it in the TLA+ model.
 
 ## RCN-17 Short sessions and MaxAttempts
 
 Rule: A session that ends before lasting MaxBackoff counts as one failed attempt toward MaxAttempts; a session lasting MaxBackoff starts the count over.
 Case: MaxAttempts 3 and a broker that completes every handshake, then drops the connection at once: the Client ends after the third session (TestShortSessionsCountTowardMaxAttempts).
 Rejected: Any successful handshake starts the count over, so MaxAttempts counts only failed dials and handshakes and a broker that keeps accepting and dropping is retried forever.
-

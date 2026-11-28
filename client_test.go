@@ -72,11 +72,7 @@ func (p *peer) readAll() {
 		if err != nil {
 			return
 		}
-		out := frame{cmd: f.Command(), body: string(f.Body())}
-		for k, v := range f.All() {
-			out.headers = append(out.headers, stomptext.Header{Name: string(k), Value: string(v)})
-		}
-		p.frames <- out
+		p.frames <- frame{cmd: f.Command(), headers: f.Headers(), body: string(f.Body())}
 	}
 }
 

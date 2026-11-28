@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-integration test-all build clean lint fmt vet staticcheck help proofs fuzz tla
+.PHONY: test test-unit test-integration test-all build clean lint fmt vet staticcheck check ci help proofs fuzz tla
 
 # Default target
 help:
@@ -13,6 +13,11 @@ help:
 	@echo "  fmt           - Format code"
 	@echo "  vet           - Run go vet"
 	@echo "  staticcheck   - Run staticcheck"
+	@echo "  check         - fmt, vet, staticcheck and unit tests"
+	@echo "  ci            - fmt, vet, staticcheck and all tests"
+	@echo "  proofs        - Build the Lean proofs and run the oracle tests (requires lake)"
+	@echo "  fuzz          - Run every fuzz target for FUZZTIME each (default 30s)"
+	@echo "  tla           - Model-check the client with TLC (requires java and tla2tools.jar)"
 	@echo ""
 	@echo "Environment variables:"
 	@echo "  STOMP_TEST_SERVER - Override default server address for integration tests (default: localhost:61613)"

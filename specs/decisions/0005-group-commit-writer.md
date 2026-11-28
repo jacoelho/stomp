@@ -11,4 +11,4 @@ ACK frames are about 50 octets; one flush per frame makes throughput syscall-bou
 ## Rejected
 - A channel of frames to the writer: one handoff per frame and no batching without extra logic.
 - Writing from the caller under a lock: one syscall per frame and callers stall on slow sockets.
-- Zero-copy large bodies with net.Buffers: deferred until a benchmark shows the copy matters.
+- Writing a large body from the caller's slice with net.Buffers: Send returns when its ctx ends (SND-8) and must not retain the body afterwards (SND-14), so the writer would have to finish or give up the write at that moment, and a transport such as TLS turns each buffer into its own write. The copy it would save measures about 19 µs (±30%) for a 1 MiB body on an Apple M2 Max, median of 10 runs; a Send of a 256-octet body takes 4.1 µs in process and 28 µs over loopback TCP.

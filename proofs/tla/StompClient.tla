@@ -26,7 +26,7 @@ CONSTANTS
 ASSUME /\ MaxGen \in Nat \ {0} /\ MaxInc \in Nat \ {0}
        /\ Cap \in Nat \ {0} /\ Window \in Nat \ {0}
        /\ Auto \in BOOLEAN /\ EndOnOverflow \in BOOLEAN /\ EarlyDeliver \in BOOLEAN /\ EnableClose \in BOOLEAN /\ CtxCancel \in BOOLEAN
-       /\ Mutant \in {"none", "nogen", "noseq", "ackonrecv", "ctxack", "nowaiting", "nobeginguard", "overflowdefault", "discardlive", "dropconfirmed", "dialafterclose"}
+       /\ Mutant \in {"none", "nogen", "noseq", "ackonrecv", "ctxack", "nowaiting", "nobeginguard", "overflowdefault", "discardlive", "dropconfirmed", "dropclosed", "dialafterclose"}
 
 Incs == 1..MaxInc
 NoD == [m |-> "none", g |-> 0, inc |-> 0]
@@ -88,7 +88,7 @@ Init ==
     /\ sessSub = "none" /\ disconnecting = FALSE /\ wbuf = <<>>
     /\ subW = [i \in Incs |-> "none"] /\ unsubW = [i \in Incs |-> "none"] /\ discW = "none"
     /\ csub = 0 /\ confirmed = {} /\ subq = [i \in Incs |-> <<>>]
-    /\ ended = [i \in Incs |-> FALSE] /\ nextInc = 0 /\ curInc = 0
+    /\ ended = [i \in Incs |-> "no"] /\ nextInc = 0 /\ curInc = 0
     /\ conn = TRUE /\ c2b = <<>> /\ b2c = <<>>
     /\ bq = Msgs /\ bsub = 0 /\ unacked = {} /\ bdisc = FALSE /\ bpend = {}
     /\ appPhase = "idle" /\ appInc = 0 /\ handles = {} /\ autoPend = {} /\ held = {}
@@ -117,19 +117,26 @@ AppSubscribe ==
 Drop(i) ==
     IF csub = i
     THEN /\ csub' = 0
-         /\ ended' = [ended EXCEPT ![i] = TRUE]
+         /\ ended' = [ended EXCEPT ![i] = "yes"]
          /\ subq' = [subq EXCEPT ![i] = <<>>]
          /\ UnsubLocked(i, FALSE)
     ELSE UNCHANGED <<csub, ended, subq, wbuf, sessSub, unsubW, windowAppend, curInc>>
 
-\* Subscribe's await returns: the receipt, or ErrOutcomeUnknown at session end.
+\* Subscribe keeps a confirmed subscription the Client still holds, or one the
+\* Client's own end ended (SUB-48): its queued messages stay readable. The
+\* "dropclosed" mutant gives up the second kind.
+Kept(i) == /\ i \in confirmed
+           /\ \/ csub = i
+              \/ life = "closed" /\ ended[i] = "client" /\ Mutant # "dropclosed"
+
+\* Subscribe's wait returns: the receipt, or ErrOutcomeUnknown at session end.
 AppSubscribeDone ==
     /\ appPhase = "subscribing" /\ subW[appInc] \in {"ok", "unknown"}
     /\ appPhase' = "idle"
     /\ IF subW[appInc] = "ok"
        THEN /\ handles' = handles \cup {appInc}
             /\ UNCHANGED <<appInc, csub, ended, subq, wbuf, sessSub, unsubW, windowAppend, curInc>>
-       ELSE IF appInc \in confirmed /\ csub = appInc /\ Mutant # "dropconfirmed"
+       ELSE IF Kept(appInc) /\ Mutant # "dropconfirmed"
        THEN /\ handles' = handles \cup {appInc}
             /\ UNCHANGED <<appInc, csub, ended, subq, wbuf, sessSub, unsubW, windowAppend, curInc>>
        ELSE /\ appInc' = 0 /\ Drop(appInc) /\ UNCHANGED handles
@@ -141,7 +148,7 @@ AppSubscribeDone ==
 AppSubscribeTimeout ==
     /\ CtxCancel /\ appPhase = "subscribing" /\ subW[appInc] = Pending
     /\ appPhase' = "idle"
-    /\ IF appInc \in confirmed /\ csub = appInc
+    /\ IF Kept(appInc)
        THEN /\ handles' = handles \cup {appInc}
             /\ UNCHANGED <<appInc, csub, ended, subq, wbuf, sessSub, unsubW, windowAppend, curInc, permitted>>
        ELSE /\ appInc' = 0 /\ Drop(appInc)
@@ -157,7 +164,7 @@ AppUnsubscribe ==
     /\ appInc' = 0
     /\ IF csub = appInc
        THEN /\ csub' = 0
-            /\ ended' = [ended EXCEPT ![appInc] = TRUE]
+            /\ ended' = [ended EXCEPT ![appInc] = "yes"]
             /\ UnsubLocked(appInc, TRUE)
        ELSE UNCHANGED <<csub, ended, wbuf, sessSub, unsubW, windowAppend, curInc>>
     /\ permitted' = permitted \cup {appInc}
@@ -180,7 +187,7 @@ AppNext(i) ==
 
 \* ReadMessage returns the end reason once the queue is empty; the handle is let go.
 AppNextEnded(i) ==
-    /\ i \in handles /\ Len(subq[i]) = 0 /\ ended[i]
+    /\ i \in handles /\ Len(subq[i]) = 0 /\ ended[i] # "no"
     /\ handles' = handles \ {i}
     /\ appInc' = IF appInc = i THEN 0 ELSE appInc
     /\ UNCHANGED <<client, net, broker, appPhase, autoPend, held, sendSt, ghost>>
@@ -262,7 +269,7 @@ Deliver(f) ==
        /\ UNCHANGED permitted
        /\ IF (EndOnOverflow \/ Mutant = "overflowdefault") /\ Len(subq[i]) >= Cap
           THEN /\ csub' = 0
-               /\ ended' = [ended EXCEPT ![i] = TRUE]
+               /\ ended' = [ended EXCEPT ![i] = "yes"]
                /\ overflowed' = TRUE
                /\ UnsubLocked(i, FALSE)
                /\ UNCHANGED subq
@@ -321,7 +328,7 @@ SessionEnd ==
     /\ discW' = Resolve(discW)
     /\ IF csub # 0 /\ csub \notin confirmed
        THEN /\ csub' = 0
-            /\ ended' = [ended EXCEPT ![csub] = TRUE]
+            /\ ended' = [ended EXCEPT ![csub] = "yes"]
             /\ subq' = [subq EXCEPT ![csub] = <<>>]
        ELSE UNCHANGED <<csub, ended, subq>>
     /\ state' = IF Running /\ Mutant # "nowaiting" THEN "waiting" ELSE state
@@ -363,7 +370,7 @@ Finish ==
     /\ ~hasSess /\ ~handshook /\ (life = "closing" \/ (Running /\ EnableClose))
     /\ life' = "closed" /\ state' = "closed"
     /\ IF csub # 0
-       THEN /\ csub' = 0 /\ ended' = [ended EXCEPT ![csub] = TRUE]
+       THEN /\ csub' = 0 /\ ended' = [ended EXCEPT ![csub] = "client"]
        ELSE UNCHANGED <<csub, ended>>
     /\ UNCHANGED <<handshook, lateBegin, gen, hasSess, linkUp, sessSub, disconnecting, wbuf,
                    subW, unsubW, discW, confirmed, subq, nextInc, curInc, net, broker, app, ghost>>
@@ -460,14 +467,15 @@ FairSpec == Spec /\ Fairness
 \* SUB-9, SUB-28: no message is acknowledged before ReadMessage stored it.
 AckedWereReturned == backed \subseteq returned
 
-\* SUB-9: every delivery the reader took is still queued or was returned by
-\* ReadMessage, unless the application permitted discarding: it unsubscribed or
-\* gave up that subscription, closed the Client, or set EndOnOverflow
-\* (SUB-43, SUB-44, SUB-45).
+\* SUB-9: every delivery the reader took is still queued where the application
+\* can read it, or was returned by ReadMessage, unless the application
+\* permitted discarding: it unsubscribed or gave up that subscription, closed
+\* the Client, or set EndOnOverflow (SUB-43, SUB-44, SUB-45).
 Queued(d) == d.inc \in Incs /\ \E k \in 1..Len(subq[d.inc]) : subq[d.inc][k] = d
+Readable(i) == i \in handles \/ (appPhase = "subscribing" /\ appInc = i)
 NoUnpermittedDiscard ==
     \/ EndOnOverflow
-    \/ \A d \in taken : Queued(d) \/ d.m \in returned \/ d.inc \in permitted
+    \/ \A d \in taken : (Queued(d) /\ Readable(d.inc)) \/ d.m \in returned \/ d.inc \in permitted
 
 \* SUB-48: a subscription holding messages has been confirmed, by its receipt
 \* or by a delivery, so a session end keeps it.

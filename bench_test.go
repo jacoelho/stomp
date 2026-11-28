@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"strconv"
 	"sync"
@@ -150,7 +149,7 @@ func openBench(b *testing.B, msg []byte) (*Client, func()) {
 		used = true
 		return cc, nil
 	}
-	c, err := Open(context.Background(), dial, MaxAttempts(1), Logger(slog.New(slog.DiscardHandler)))
+	c, err := Open(context.Background(), dial, MaxAttempts(1))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -233,20 +232,6 @@ func BenchmarkSend(b *testing.B) {
 			}
 		})
 	})
-}
-
-func BenchmarkOwnHeaders(b *testing.B) {
-	dec := stomptext.NewDecoder(bytes.NewReader(benchMessage(64)))
-	f, err := dec.ReadFrame()
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if hs := ownHeaders(f); len(hs) != 5 {
-			b.Fatal(len(hs))
-		}
-	}
 }
 
 func BenchmarkPushRead(b *testing.B) {

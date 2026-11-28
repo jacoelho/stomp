@@ -81,6 +81,33 @@ func BenchmarkReadFrameChunked(b *testing.B) {
 	}
 }
 
+func BenchmarkFrameHeaders(b *testing.B) {
+	f, err := stomptext.NewDecoder(bytes.NewReader(benchFrame(64))).ReadFrame()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if hs := f.Headers(); len(hs) != 5 {
+			b.Fatal(len(hs))
+		}
+	}
+}
+
+func BenchmarkFrameAppendTo(b *testing.B) {
+	f, err := stomptext.NewDecoder(bytes.NewReader(benchFrame(64))).ReadFrame()
+	if err != nil {
+		b.Fatal(err)
+	}
+	buf := make([]byte, 0, 4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		if buf, err = f.AppendTo(buf[:0], stomptext.Version12); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkAppendAck(b *testing.B) {
 	hs := stomptext.Headers{{Name: "id", Value: "ID:artemis-12345-1"}}
 	buf := make([]byte, 0, 4096)
